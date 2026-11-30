@@ -1794,10 +1794,9 @@ class ArticulationData:
         ``qd_cmd`` is the CBF-QP solution closest to the policy under
         ``h(u^k) + g·(u - u^k) >= 0`` on every force and pressure row.
         ``h = cri_limit - F/F_iso`` and the same for pressure. The QP takes
-        one trust-region step on the whole joint-velocity vector. The library
-        repeats that step until a fresh forward is at or under the limit, and
-        otherwise sends zero joint velocity. A forward that is still over the
-        limit is replaced by zero here as well. A zero command is stored as
+        one trust-region step on the whole joint-velocity vector.         The library step is the minimum-norm correction from the force and
+        pressure derivatives. A forward that is still over the limit is kept.
+        A zero command is stored as
         CRI 0. Each changed non-zero command is read with ``AtMotionState``.
         An unchanged command under the limit keeps ``cri_pre``.
         With the filter off the sent command is ``qd_RL``.
@@ -1901,18 +1900,6 @@ class ArticulationData:
                 else:
                     flat = judged.reshape(n_rows, -1)
                     flat[stopped] = 0
-                    judged = flat.reshape_as(cri_pre)
-            # 재계산한 F/F_iso, P/P_iso가 한계를 넘으면 그 로봇의 관절 속도를 0으로 둔다.
-            peak = judged.reshape(n_rows, -1).amax(dim=-1)
-            reject = peak > (self._cri_filter_limit + 1.0e-4)
-            if bool(reject.any()):
-                qd_cmd = qd_cmd.clone()
-                qd_cmd[reject] = 0
-                if judged.shape[0] == n_rows:
-                    judged[reject] = 0
-                else:
-                    flat = judged.reshape(n_rows, -1)
-                    flat[reject] = 0
                     judged = flat.reshape_as(cri_pre)
         delta = torch.linalg.norm((qd_cmd - qd_rl).reshape(qd_rl.shape[0], -1), dim=-1)
         self._cri_filter_delta.copy_(delta.to(dtype=self._cri_filter_delta.dtype))

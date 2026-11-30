@@ -19,6 +19,7 @@ from isaaclab.utils import math as math_utils
 if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedEnv, ManagerBasedRLEnv
 
+from .observations import simpnet_arm_hits_obstacle
 from .rewards import reach_success_criteria
 
 
@@ -280,6 +281,41 @@ def rewind_arm_on_cri_limit(
         )
     env._ovf_rewind_count[crossed] += 1.0
     _rewind_reach_spawn(env, crossed.nonzero(as_tuple=False).flatten())
+
+
+def rewind_arm_on_obstacle_collision(
+    env: ManagerBasedEnv,
+    env_ids: torch.Tensor | None,
+    command_name: str,
+    asset_cfg: SceneEntityCfg,
+    enabled: bool | float = True,
+) -> None:
+    """Put the arm back at its spawn when a link tube meets a box.
+
+    The episode keeps running. Envs that reset on this step are left as the
+    reset wrote them. ``enabled`` is accepted so the term matches the CRI rewind.
+    """
+    if not enabled or not hasattr(env, "_reach_spawn_joint_pos"):
+        return
+    asset: Articulation = env.scene[asset_cfg.name]
+    if not asset.is_initialized:
+        return
+    command = env.command_manager.get_command(command_name)
+    hit = torch.zeros(env.num_envs, dtype=torch.bool, device=command.device)
+    if env_ids is None:
+        hit = simpnet_arm_hits_obstacle(env, asset, command[:, :2])
+    else:
+        ids = env_ids if isinstance(env_ids, torch.Tensor) else torch.as_tensor(env_ids, device=command.device)
+        if ids.numel() == 0:
+            return
+        hit[ids] = simpnet_arm_hits_obstacle(env, asset, command[ids, :2], ids)
+    reset_buf = getattr(env, "reset_buf", None)
+    if reset_buf is not None:
+        hit = hit & ~reset_buf
+    if not hasattr(env, "_obstacle_rewind_count"):
+        env._obstacle_rewind_count = torch.zeros(env.num_envs, device=command.device)
+    env._obstacle_rewind_count[hit] += 1.0
+    _rewind_reach_spawn(env, hit.nonzero(as_tuple=False).flatten())
 
 
 def resample_ee_pose_command_on_reach(

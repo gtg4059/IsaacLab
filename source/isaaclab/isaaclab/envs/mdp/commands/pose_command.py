@@ -233,11 +233,15 @@ class UniformPoseTrigCommand(CommandTrigTerm):
             return self.robot.data.root_quat_w
         return self.robot.data.body_quat_w[:, self.origin_body_idx]
 
-    def _resample_command(self, env_ids: Sequence[int]):
-        n = len(env_ids)
-        r = torch.empty(n, device=self.device)
-        theta = torch.empty(n, device=self.device)
-        z = torch.empty(n, device=self.device)
+    def _position_rejected(self, pos: torch.Tensor) -> torch.Tensor:
+        """True where ``pos`` must be drawn again. Default accepts every sample."""
+        return torch.zeros(pos.shape[0], dtype=torch.bool, device=pos.device)
+
+    def _sample_position(self, count: int) -> torch.Tensor:
+        """Sample ``(x, y, z)`` in the command frame after the range filters."""
+        r = torch.empty(count, device=self.device)
+        theta = torch.empty(count, device=self.device)
+        z = torch.empty(count, device=self.device)
         r.uniform_(*self.cfg.ranges.pos_r)
         theta.uniform_(*self.cfg.ranges.pos_th)
         z.uniform_(*self.cfg.ranges.pos_z)
@@ -276,11 +280,18 @@ class UniformPoseTrigCommand(CommandTrigTerm):
                 z[idx] = z_new
                 pending[idx] = (r_new * r_new + z_new * z_new) > (max_norm * max_norm)
 
-        x = r * torch.cos(theta)
-        y = r * torch.sin(theta)
-        self.pose_command_b[env_ids, 0] = x
-        self.pose_command_b[env_ids, 1] = y
-        self.pose_command_b[env_ids, 2] = z
+        return torch.stack((r * torch.cos(theta), r * torch.sin(theta), z), dim=-1)
+
+    def _resample_command(self, env_ids: Sequence[int]):
+        pos = self._sample_position(len(env_ids))
+        pending = self._position_rejected(pos)
+        for _ in range(32):
+            if not pending.any():
+                break
+            idx = pending.nonzero(as_tuple=False).squeeze(-1)
+            pos[idx] = self._sample_position(idx.numel())
+            pending[idx] = self._position_rejected(pos[idx])
+        self.pose_command_b[env_ids, 0:3] = pos
 
         euler_angles = torch.zeros_like(self.pose_command_b[env_ids, :3])
         euler_angles[:, 0].uniform_(*self.cfg.ranges.roll)

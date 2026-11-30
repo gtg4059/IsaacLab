@@ -54,7 +54,11 @@ AppLauncher.add_app_launcher_args(parser)
 # parse the arguments
 args_cli, hydra_args = parser.parse_known_args()
 # always enable cameras to record video
-if args_cli.video or os.environ.get("SFD_PLAY_CLIPS", "").strip():
+if (
+    args_cli.video
+    or os.environ.get("SFD_PLAY_CLIPS", "").strip()
+    or os.environ.get("SFD_PLAY_TRAJ_VIDEOS", "").strip()
+):
     args_cli.enable_cameras = True
 
 # clear out sys.argv for Hydra
@@ -238,13 +242,19 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     env_cfg.log_dir = log_dir
 
     color_over = os.environ.get("SFD_CRI_LINK_COLOR") == "1"
-    if color_over and env_cfg.scene.num_envs == 1:
+    traj_videos = int(os.environ.get("SFD_PLAY_TRAJ_VIDEOS", "0") or "0")
+    play_filter = os.environ.get("SFD_PLAY_FILTER") == "1"
+    if play_filter and hasattr(getattr(env_cfg, "actions", None), "arm_action"):
+        env_cfg.actions.arm_action.filter_enabled = True
+    if (color_over or traj_videos) and env_cfg.scene.num_envs == 1:
         env_cfg.viewer.eye = (1.8, -1.8, 1.3)
         env_cfg.viewer.lookat = (0.0, 0.0, 0.6)
     # create isaac environment
     clip_spec = os.environ.get("SFD_PLAY_CLIPS", "").strip()
     env = gym.make(
-        args_cli.task, cfg=env_cfg, render_mode="rgb_array" if args_cli.video or clip_spec else None
+        args_cli.task,
+        cfg=env_cfg,
+        render_mode="rgb_array" if args_cli.video or clip_spec or traj_videos else None,
     )
     if color_over or clip_spec:
         env = _CriLinkColorWrapper(env, threshold=0.96 if clip_spec else None)
@@ -290,7 +300,9 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     # export the trained policy to JIT and ONNX formats
     export_model_dir = os.path.join(os.path.dirname(resume_path), "exported")
 
-    if version.parse(installed_version) >= version.parse("4.0.0"):
+    if traj_videos:
+        print("[INFO] Skipping JIT/ONNX export for trajectory videos.")
+    elif version.parse(installed_version) >= version.parse("4.0.0"):
         # use the new export functions for rsl-rl >= 4.0.0
         runner.export_policy_to_jit(path=export_model_dir, filename="policy.pt")
         runner.export_policy_to_onnx(path=export_model_dir, filename="policy.onnx")
@@ -321,6 +333,61 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     last_cmd_key: torch.Tensor | None = None
     cri_log_path = os.environ.get("SFD_PLAY_MAX_CRI_CSV")
     cri_rows: list[list[float]] = []
+    traj_frames: list = []
+    traj_cri: list[float] = []
+    traj_qd: list[list[float]] = []
+    traj_episodes: list[list[float]] = []
+    traj_qd_episodes: list[list[list[float]]] = []
+    traj_joint_names = (
+        "shoulder_pan_joint",
+        "shoulder_lift_joint",
+        "elbow_joint",
+        "wrist_1_joint",
+        "wrist_2_joint",
+        "wrist_3_joint",
+    )
+    traj_stem = os.path.splitext(os.path.basename(resume_path))[0]
+    traj_tag = os.environ.get("SFD_PLAY_TRAJ_TAG", "").strip()
+    if play_filter and not traj_tag:
+        traj_tag = "filter"
+    if traj_tag:
+        traj_stem = f"{traj_stem}_{traj_tag}"
+    traj_dir = os.path.join(video_dir, traj_stem)
+
+    def _done_flag(done_value) -> bool:
+        if torch.is_tensor(done_value):
+            return bool(done_value.flatten()[0].item())
+        return bool(done_value)
+
+    def _traj_grab() -> None:
+        frame = env.unwrapped.render()
+        if frame is None:
+            return
+        robot = env.unwrapped.scene["robot"]
+        cri = robot.data.CRI.detach()
+        names = list(robot.joint_names)
+        index = [names.index(name) for name in traj_joint_names]
+        qd = robot.data.cri_filter_qd_cmd[0, index].detach().cpu().tolist()
+        traj_frames.append(frame.copy())
+        traj_cri.append(float(cri.reshape(cri.shape[0], -1)[0].amax()))
+        traj_qd.append([float(v) for v in qd])
+
+    def _traj_flush() -> None:
+        import imageio.v2 as imageio
+
+        if not traj_frames:
+            return
+        os.makedirs(traj_dir, exist_ok=True)
+        index = len(traj_episodes) + 1
+        path = os.path.join(traj_dir, f"play_{traj_stem}_traj{index}.mp4")
+        fps = max(1, int(round(1.0 / dt)))
+        imageio.mimsave(path, list(traj_frames), fps=fps, codec="libx264", quality=8)
+        traj_episodes.append(list(traj_cri))
+        traj_qd_episodes.append([list(row) for row in traj_qd])
+        print(f"[INFO] Trajectory video written: {path}  frames={len(traj_frames)}", flush=True)
+        traj_frames.clear()
+        traj_cri.clear()
+        traj_qd.clear()
     motion_path = os.environ.get("SFD_PLAY_MOTION_TXT")
     motion_rows: list[tuple[float, list[float], list[float], int]] = []
     motion_joint_names = (
@@ -395,6 +462,9 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     # simulate environment
     while simulation_app.is_running():
         start_time = time.time()
+        if traj_videos and not traj_frames:
+            with torch.inference_mode():
+                _traj_grab()
         # run everything in inference mode
         with torch.inference_mode():
             base = env.unwrapped
@@ -423,7 +493,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
                 policy.reset(dones)
             else:
                 policy_nn.reset(dones)
-        if args_cli.video or cri_log_path or motion_path or clip_marks:
+        if args_cli.video or cri_log_path or motion_path or clip_marks or traj_videos:
             timestep += 1
             if clip_marks:
                 active = [
@@ -455,7 +525,15 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
             # even when the viewport recorder is off.
             if clip_marks and timestep >= clip_end:
                 break
-            if not clip_marks and timestep >= args_cli.video_length:
+            if traj_videos:
+                ended = _done_flag(dones) or len(traj_frames) >= 600
+                if ended:
+                    _traj_flush()
+                    if len(traj_episodes) >= traj_videos:
+                        break
+                else:
+                    _traj_grab()
+            elif not clip_marks and timestep >= args_cli.video_length:
                 break
 
         # time delay for real-time evaluation
@@ -471,6 +549,23 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
             for step, row in enumerate(cri_rows, start=1):
                 handle.write(f"{step},{step * dt:.6f}," + ",".join(f"{v:.6f}" for v in row) + "\n")
         print(f"[INFO] Max CRI trace written: {cri_log_path}  steps={len(cri_rows)}")
+    if traj_episodes:
+        os.makedirs(traj_dir, exist_ok=True)
+        cri_csv = os.path.join(traj_dir, f"play_{traj_stem}_max_cri.csv")
+        with open(cri_csv, "w", encoding="utf-8") as handle:
+            handle.write("episode,step,time_s,max_cri\n")
+            for episode, series in enumerate(traj_episodes, start=1):
+                for step, value in enumerate(series):
+                    handle.write(f"{episode},{step},{step * dt:.6f},{value:.6f}\n")
+        print(f"[INFO] Max CRI traces written: {cri_csv}  episodes={len(traj_episodes)}")
+        qd_csv = os.path.join(traj_dir, f"play_{traj_stem}_joint_vel.csv")
+        with open(qd_csv, "w", encoding="utf-8") as handle:
+            handle.write("episode,step,time_s," + ",".join(traj_joint_names) + "\n")
+            for episode, series in enumerate(traj_qd_episodes, start=1):
+                for step, row in enumerate(series):
+                    vals = ",".join(f"{v:.6f}" for v in row)
+                    handle.write(f"{episode},{step},{step * dt:.6f},{vals}\n")
+        print(f"[INFO] Joint velocity traces written: {qd_csv}  episodes={len(traj_qd_episodes)}")
     if motion_path and motion_rows:
         os.makedirs(os.path.dirname(motion_path) or ".", exist_ok=True)
         if len(motion_rows) > 1:
