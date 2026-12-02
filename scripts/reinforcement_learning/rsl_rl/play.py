@@ -58,6 +58,7 @@ if (
     args_cli.video
     or os.environ.get("SFD_PLAY_CLIPS", "").strip()
     or os.environ.get("SFD_PLAY_TRAJ_VIDEOS", "").strip()
+    or os.environ.get("SFD_PLAY_REWIND_SEEK") == "1"
 ):
     args_cli.enable_cameras = True
 
@@ -78,6 +79,7 @@ installed_version = metadata.version("rsl-rl-lib")
 
 """Rest everything follows."""
 
+import json
 import os
 import time
 
@@ -203,6 +205,112 @@ class _CriLinkColorWrapper(gym.Wrapper):
         self._markers.visualize(translations=translations)
 
 
+def _same_start_snapshot(base) -> dict:
+    """Joint state and reach command after a reset. Both define the start."""
+    robot = base.scene["robot"]
+    command = base.command_manager.get_term("ee_pose")
+    return {
+        "q": robot.data.joint_pos[0].detach().cpu().tolist(),
+        "qd": robot.data.joint_vel[0].detach().cpu().tolist(),
+        "pose": command.pose_command_b[0].detach().cpu().tolist(),
+    }
+
+
+def _apply_same_start(base, start: dict) -> None:
+    """Put env 0 back on a saved spawn and command.
+
+    ``reset`` clears the episode, then this overwrites the arm and the target
+    so a later policy does not draw a new start. The stored spawn is the pose
+    an OVF or box rewind returns to.
+    """
+    from isaaclab_tasks.manager_based.manipulation.reach.mdp.observations import sync_simpnet_obstacle_visuals
+
+    robot = base.scene["robot"]
+    device = robot.device
+    env_ids = torch.tensor([0], device=device)
+    q = torch.tensor(start["q"], device=device, dtype=robot.data.joint_pos.dtype).unsqueeze(0)
+    qd = torch.tensor(start["qd"], device=device, dtype=robot.data.joint_vel.dtype).unsqueeze(0)
+    robot.write_joint_state_to_sim(q, qd, env_ids=env_ids)
+    robot.set_joint_position_target(q, env_ids=env_ids)
+    robot.set_joint_velocity_target(qd, env_ids=env_ids)
+    if hasattr(base, "_reach_spawn_joint_pos"):
+        base._reach_spawn_joint_pos[0] = q[0]
+        base._reach_spawn_joint_vel[0] = qd[0]
+    command = base.command_manager.get_term("ee_pose")
+    pose = torch.tensor(start["pose"], device=device, dtype=command.pose_command_b.dtype)
+    command.pose_command_b[0] = pose
+    command.time_left[0] = float("inf")
+    command._update_metrics()
+    cached_xy = getattr(base, "_simpnet_obstacle_xy", None)
+    if cached_xy is not None:
+        cached_xy[0] = float("nan")
+    sync_simpnet_obstacle_visuals(base, "ee_pose", robot)
+    base.sim.forward()
+    base.scene.update(dt=base.physics_dt)
+
+
+def _same_start_row(base) -> tuple[list[float], list[float], float]:
+    robot = base.scene["robot"]
+    command = base.command_manager.get_term("ee_pose")
+    origin = base.scene.env_origins[0]
+    ee = (robot.data.body_pos_w[0, command.body_idx] - origin).detach().cpu().tolist()
+    goal = command.pose_command_b[0, :3].detach().cpu().tolist()
+    cri = robot.data.CRI.detach()
+    peak = float(cri.reshape(cri.shape[0], -1)[0].amax())
+    return [float(v) for v in ee], [float(v) for v in goal], peak
+
+
+def _play_same_starts(env, policy, dt: float, starts_path: str, traj_dir: str, traj_stem: str) -> None:
+    """Roll the loaded policy out from starts shared with the other checkpoint."""
+    count = int(os.environ.get("SFD_PLAY_SAME_STARTS_N", "4") or "4")
+    base = env.unwrapped
+    if os.path.isfile(starts_path):
+        with open(starts_path, encoding="utf-8") as handle:
+            starts = json.load(handle)["starts"]
+        print(f"[SAME-START] loaded {len(starts)} starts from {starts_path}", flush=True)
+    else:
+        starts = []
+        for index in range(count):
+            env.reset()
+            starts.append(_same_start_snapshot(base))
+            goal = starts[-1]["pose"][:3]
+            print(f"[SAME-START] sampled {index + 1} goal={goal}", flush=True)
+        os.makedirs(os.path.dirname(starts_path) or ".", exist_ok=True)
+        with open(starts_path, "w", encoding="utf-8") as handle:
+            json.dump({"starts": starts}, handle)
+        print(f"[SAME-START] wrote {starts_path}", flush=True)
+    starts = starts[:count]
+    os.makedirs(traj_dir, exist_ok=True)
+    csv_path = os.path.join(traj_dir, f"play_{traj_stem}_ee_cri.csv")
+    rows: list[str] = []
+    device = base.device
+    for episode, start in enumerate(starts, start=1):
+        with torch.inference_mode():
+            env.reset()
+            _apply_same_start(base, start)
+            obs = env.get_observations()
+            if hasattr(policy, "reset"):
+                policy.reset(torch.ones(base.num_envs, dtype=torch.long, device=device))
+            for step in range(600):
+                ee, goal, peak = _same_start_row(base)
+                rows.append(
+                    f"{episode},{step},{step * dt:.6f},"
+                    f"{ee[0]:.6f},{ee[1]:.6f},{ee[2]:.6f},"
+                    f"{goal[0]:.6f},{goal[1]:.6f},{goal[2]:.6f},{peak:.6f}"
+                )
+                actions = policy(obs)
+                obs, _, dones, _ = env.step(actions)
+                if hasattr(policy, "reset"):
+                    policy.reset(dones)
+                if bool(dones.flatten()[0].item()):
+                    break
+        print(f"[SAME-START] episode {episode} steps={step + 1} goal={start['pose'][:3]}", flush=True)
+    with open(csv_path, "w", encoding="utf-8") as handle:
+        handle.write("episode,step,time_s,ee_x,ee_y,ee_z,goal_x,goal_y,goal_z,max_cri\n")
+        handle.write("\n".join(rows) + "\n")
+    print(f"[SAME-START] wrote {csv_path} rows={len(rows)}", flush=True)
+
+
 @hydra_task_config(args_cli.task, args_cli.agent)
 def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agent_cfg: RslRlBaseRunnerCfg):
     """Play with RSL-RL agent."""
@@ -243,10 +351,13 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
 
     color_over = os.environ.get("SFD_CRI_LINK_COLOR") == "1"
     traj_videos = int(os.environ.get("SFD_PLAY_TRAJ_VIDEOS", "0") or "0")
+    rewind_seek = os.environ.get("SFD_PLAY_REWIND_SEEK") == "1"
+    hit_check = os.environ.get("SFD_CRI_HIT_CHECK") == "1"
     play_filter = os.environ.get("SFD_PLAY_FILTER") == "1"
     if play_filter and hasattr(getattr(env_cfg, "actions", None), "arm_action"):
         env_cfg.actions.arm_action.filter_enabled = True
-    if (color_over or traj_videos) and env_cfg.scene.num_envs == 1:
+    if rewind_seek or ((color_over or traj_videos) and env_cfg.scene.num_envs == 1):
+        env_cfg.viewer.env_index = 0
         env_cfg.viewer.eye = (1.8, -1.8, 1.3)
         env_cfg.viewer.lookat = (0.0, 0.0, 0.6)
     # create isaac environment
@@ -254,7 +365,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     env = gym.make(
         args_cli.task,
         cfg=env_cfg,
-        render_mode="rgb_array" if args_cli.video or clip_spec or traj_videos else None,
+        render_mode="rgb_array" if args_cli.video or clip_spec or traj_videos or rewind_seek else None,
     )
     if color_over or clip_spec:
         env = _CriLinkColorWrapper(env, threshold=0.96 if clip_spec else None)
@@ -300,7 +411,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     # export the trained policy to JIT and ONNX formats
     export_model_dir = os.path.join(os.path.dirname(resume_path), "exported")
 
-    if traj_videos:
+    if traj_videos or rewind_seek or hit_check or os.environ.get("SFD_PLAY_SAME_STARTS", "").strip():
         print("[INFO] Skipping JIT/ONNX export for trajectory videos.")
     elif version.parse(installed_version) >= version.parse("4.0.0"):
         # use the new export functions for rsl-rl >= 4.0.0
@@ -459,6 +570,285 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         clip_frames[index] = []
         clip_saved[index] = True
         print(f"[INFO] OVF clip written: {path}  frames={len(frames)}", flush=True)
+    def _record_first_rewind() -> None:
+        """Roll many envs until one rewinds, then film that env's poses on env 0.
+
+        The filter keeps a single-env replay under the barrier. A rejected
+        correction, or a link tube meeting a box, still rewinds in a large batch.
+        """
+        import imageio.v2 as imageio
+        import numpy as np
+        from PIL import Image, ImageDraw, ImageFont
+
+        from isaaclab_tasks.manager_based.manipulation.reach.mdp.observations import (
+            sync_simpnet_obstacle_visuals,
+        )
+
+        nonlocal obs
+        base = env.unwrapped
+        robot = base.scene["robot"]
+        command = base.command_manager.get_term("ee_pose")
+        n_env = base.num_envs
+        device = robot.device
+        max_steps = int(os.environ.get("SFD_PLAY_REWIND_STEPS", "600"))
+        after = int(os.environ.get("SFD_PLAY_REWIND_AFTER", "30"))
+        zeros = torch.zeros(n_env, device=device)
+        prev_ovf = zeros.clone()
+        prev_obs = zeros.clone()
+        history: list[dict] = []
+        live_frames: list = []
+        hit = None
+        new_policy = version.parse(installed_version) >= version.parse("4.0.0")
+        print(
+            f"[REWIND-SEEK] envs={n_env} max_steps={max_steps} filter stays on",
+            flush=True,
+        )
+        if n_env == 1:
+            for _ in range(4):
+                base.render()
+        for step in range(1, max_steps + 1):
+            with torch.inference_mode():
+                actions = policy(obs)
+                obs, _, dones, _ = env.step(actions)
+                if new_policy:
+                    policy.reset(dones)
+                else:
+                    policy_nn.reset(dones)
+            ovf = getattr(base, "_ovf_rewind_count", None)
+            obstacle = getattr(base, "_obstacle_rewind_count", None)
+            ovf_now = zeros if ovf is None else ovf.detach()
+            obs_now = zeros if obstacle is None else obstacle.detach()
+            cri = robot.data.CRI.detach().reshape(n_env, -1).amax(dim=-1)
+            history.append(
+                {
+                    "q": robot.data.joint_pos.detach().cpu(),
+                    "cmd": command.pose_command_b.detach().cpu(),
+                    "cri": cri.detach().cpu(),
+                    "ep": base.episode_length_buf.detach().cpu(),
+                }
+            )
+            if n_env == 1:
+                ep_now = int(base.episode_length_buf[0])
+                if hit is None and ep_now == 0:
+                    live_frames.clear()
+                shot = base.render()
+                if shot is not None and float(np.asarray(shot).mean()) > 0.0:
+                    live_frames.append(np.array(shot, copy=True))
+            cri_up = ovf_now > prev_ovf
+            box_up = obs_now > prev_obs
+            # The first steps are spawn overlaps. A rewind video needs the arm to have moved.
+            moved = base.episode_length_buf >= 8
+            fresh = (cri_up | box_up) & moved
+            if hit is None and bool(fresh.any()):
+                index = int(fresh.nonzero(as_tuple=False).flatten()[0])
+                kind = []
+                if bool(cri_up[index]):
+                    kind.append("cri")
+                if bool(box_up[index]):
+                    kind.append("box")
+                hit = {
+                    "step": step,
+                    "env": index,
+                    "kind": "+".join(kind),
+                    "cri": float(cri[index]),
+                    "remain": after,
+                }
+                print(
+                    f"[REWIND-SEEK] hit step={step} env={index} kind={hit['kind']} cri={hit['cri']:.4f}",
+                    flush=True,
+                )
+                if live_frames:
+                    font = ImageFont.truetype(
+                        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 42
+                    )
+                    image = Image.fromarray(live_frames[-1])
+                    draw = ImageDraw.Draw(image)
+                    text = f"REWIND {hit['kind']}  CRI {hit['cri']:.3f}"
+                    bbox = draw.textbbox((0, 0), text, font=font)
+                    draw.text(
+                        (image.width - (bbox[2] - bbox[0]) - 24, 18),
+                        text,
+                        font=font,
+                        fill=(0, 0, 0),
+                    )
+                    live_frames[-1] = np.asarray(image)
+            elif hit is not None:
+                hit["remain"] -= 1
+                if hit["remain"] <= 0:
+                    break
+            prev_ovf = ovf_now.clone()
+            prev_obs = obs_now.clone()
+            if step % 50 == 0 and hit is None:
+                print(
+                    f"[REWIND-SEEK] step={step} cri_rewinds={float(ovf_now.sum()):.0f}"
+                    f" box_rewinds={float(obs_now.sum()):.0f} max_cri={float(cri.max()):.3f}",
+                    flush=True,
+                )
+        if hit is None:
+            print("[REWIND-SEEK] no rewind in the search window", flush=True)
+            return
+        if n_env == 1 and live_frames:
+            os.makedirs(traj_dir, exist_ok=True)
+            stem = f"play_{traj_stem}_rewind_{hit['kind']}"
+            path = os.path.join(traj_dir, f"{stem}.mp4")
+            fps = max(1, int(round(1.0 / dt)))
+            imageio.mimsave(path, live_frames, fps=fps, codec="libx264", quality=8)
+            print(
+                f"[REWIND-SEEK] video={path} frames={len(live_frames)} kind={hit['kind']}"
+                f" cri={hit['cri']:.4f}",
+                flush=True,
+            )
+            return
+        env_index = hit["env"]
+        ep_len = int(history[hit["step"] - 1]["ep"][env_index])
+        start = max(0, hit["step"] - ep_len)
+        clip = history[start : hit["step"] + after]
+        os.makedirs(traj_dir, exist_ok=True)
+        stem = f"play_{traj_stem}_rewind_{hit['kind']}"
+        path = os.path.join(traj_dir, f"{stem}.mp4")
+        font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 42)
+        frames = []
+        env_ids = torch.tensor([0], device=device)
+        origin0 = base.scene.env_origins[0].detach().cpu().numpy()
+        cam_eye = origin0 + np.array([1.7, -1.7, 1.2])
+        cam_target = origin0 + np.array([0.0, 0.0, 0.5])
+        print(f"[REWIND-SEEK] camera eye={cam_eye.tolist()} target={cam_target.tolist()}", flush=True)
+        with torch.inference_mode():
+            for local, row in enumerate(clip):
+                q = row["q"][env_index].to(device=device, dtype=robot.data.joint_pos.dtype).unsqueeze(0)
+                qd = torch.zeros_like(q)
+                robot.write_joint_state_to_sim(q, qd, env_ids=env_ids)
+                command.pose_command_b[0] = row["cmd"][env_index].to(
+                    device=device, dtype=command.pose_command_b.dtype
+                )
+                command._update_command()
+                cached_xy = getattr(base, "_simpnet_obstacle_xy", None)
+                if cached_xy is not None and cached_xy.shape[0] == n_env:
+                    cached_xy[0] = float("nan")
+                sync_simpnet_obstacle_visuals(base, "ee_pose", robot)
+                base.sim.forward()
+                if n_env > 1:
+                    base.sim.set_camera_view(eye=cam_eye, target=cam_target)
+                if local == 0:
+                    for _ in range(3):
+                        base.sim.render()
+                shot = base.render(recompute=True)
+                if shot is None:
+                    continue
+                if local == 0:
+                    print(f"[REWIND-SEEK] first frame mean={float(np.asarray(shot).mean()):.2f}", flush=True)
+                image = Image.fromarray(np.array(shot, copy=True))
+                draw = ImageDraw.Draw(image)
+                mark = local == (hit["step"] - 1 - start)
+                text = f"CRI {float(row['cri'][env_index]):.3f}"
+                if mark:
+                    text += f"  REWIND {hit['kind']}"
+                bbox = draw.textbbox((0, 0), text, font=font)
+                draw.text((image.width - (bbox[2] - bbox[0]) - 24, 18), text, font=font, fill=(0, 0, 0))
+                frames.append(np.asarray(image))
+        if not frames:
+            print("[REWIND-SEEK] render returned no frames", flush=True)
+            return
+        fps = max(1, int(round(1.0 / dt)))
+        imageio.mimsave(path, frames, fps=fps, codec="libx264", quality=8)
+        csv_path = os.path.join(traj_dir, f"{stem}.csv")
+        with open(csv_path, "w", encoding="utf-8") as handle:
+            handle.write("step,time_s,max_cri,rewind\n")
+            for local, row in enumerate(clip):
+                mark = int(local == (hit["step"] - 1 - start))
+                handle.write(
+                    f"{local},{local * dt:.6f},{float(row['cri'][env_index]):.6f},{mark}\n"
+                )
+        print(
+            f"[REWIND-SEEK] video={path} frames={len(frames)} kind={hit['kind']}"
+            f" cri={hit['cri']:.4f} env={env_index}",
+            flush=True,
+        )
+
+    if hit_check:
+        from isaaclab_tasks.manager_based.manipulation.reach.mdp.observations import simpnet_arm_hits_obstacle
+
+        base = env.unwrapped
+        steps = int(os.environ.get("SFD_CRI_HIT_STEPS", "144"))
+        counts = {key: 0 for key in ("rows", "over", "over_hit", "hit", "over199", "over199_hit")}
+        peak = {"all": 0.0, "hit": 0.0}
+        term_cfg = next(
+            cfg
+            for cfg in base.event_manager._mode_term_cfgs["interval"]
+            if cfg.func.__name__ == "rewind_arm_on_cri_limit"
+        )
+        orig_rewind = term_cfg.func
+
+        def _count_before_rewind(env, env_ids, enabled=True):
+            asset = env.scene["robot"]
+            command = env.command_manager.get_command("ee_pose")
+            cri = asset.data.CRI.detach().reshape(asset.data.CRI.shape[0], -1).amax(dim=-1)
+            tube = simpnet_arm_hits_obstacle(env, asset, command[:, :2])
+            reset = getattr(env, "reset_buf", None)
+            live = env.episode_length_buf >= 8
+            if reset is not None:
+                live = live & ~reset
+            if bool(live.any()):
+                c = cri[live]
+                h = tube[live]
+                over = c > 0.96
+                over199 = c > 1.99
+                counts["rows"] += int(live.sum())
+                counts["over"] += int(over.sum())
+                counts["over_hit"] += int((over & h).sum())
+                counts["hit"] += int(h.sum())
+                counts["over199"] += int(over199.sum())
+                counts["over199_hit"] += int((over199 & h).sum())
+                peak["all"] = max(peak["all"], float(c.max()))
+                if bool(h.any()):
+                    peak["hit"] = max(peak["hit"], float(c[h].max()))
+            return orig_rewind(env, env_ids, enabled=enabled)
+
+        term_cfg.func = _count_before_rewind
+        obs = env.get_observations()
+        for step in range(1, steps + 1):
+            with torch.inference_mode():
+                actions = policy(obs)
+                obs, _, dones, _ = env.step(actions)
+                if hasattr(policy, "reset"):
+                    policy.reset(dones)
+            if step % 48 == 0:
+                print(
+                    f"[CRI-HIT] step={step} rows={counts['rows']} over96={counts['over']}"
+                    f" over_and_tube={counts['over_hit']} tube={counts['hit']}"
+                    f" peak={peak['all']:.3f}",
+                    flush=True,
+                )
+        over = counts["over"]
+        hit = counts["hit"]
+        print(
+            "[CRI-HIT] done"
+            f" steps={steps}"
+            f" rows={counts['rows']}"
+            f" cri>0.96={over}"
+            f" of_which_tube={counts['over_hit']}"
+            f" tube={hit}"
+            f" tube_and_cri>0.96={counts['over_hit']}"
+            f" cri>1.99={counts['over199']}"
+            f" of_which_tube={counts['over199_hit']}"
+            f" peak_cri={peak['all']:.4f}"
+            f" peak_cri_on_tube={peak['hit']:.4f}",
+            flush=True,
+        )
+        env.close()
+        return
+
+    if rewind_seek:
+        _record_first_rewind()
+        env.close()
+        return
+
+    same_starts_path = os.environ.get("SFD_PLAY_SAME_STARTS", "").strip()
+    if same_starts_path:
+        _play_same_starts(env, policy, dt, same_starts_path, traj_dir, traj_stem)
+        env.close()
+        return
+
     # simulate environment
     while simulation_app.is_running():
         start_time = time.time()

@@ -3,7 +3,10 @@
 articulation/__init__.py 맨 위 (ArticulationData import 전) 에 configure_cudacri 호출.
 
 lib/<major.minor>[-cu128]/ 번들 (예: lib/3.11, lib/3.12, lib/3.12-cu128) 에
-libcrypto++.so.8, libjsoncpp.so.25 등이 포함된다.
+libcrypto++.so.8, libjsoncpp.so.25 등이 포함된다. TensorRT 10 과 libcudart.so.13 은
+버전 묶음이 공유하는 lib/runtime/ 에 둔다. 각 .so 의 RUNPATH 는 $ORIGIN 과
+$ORIGIN/../runtime 뿐이라 SafeGiver 빌드 트리나 이 기계의 CUDA 설치 경로를 보지 않는다.
+torch 는 대상 컴퓨터의 Isaac Lab 환경이 제공한다.
 configure_cudacri 는 Python 버전 + CUDA 태그(SFD_CUDACRI_CUDA / Isaac Sim)로 디렉터리를 고른다
 (구형 평탄 lib/ 도 허용).
 TensorRT: Engine/.../model_fp16.engine 우선, deserialize 실패 시 같은 폴더 model.onnx 로 런타임 빌드.
@@ -878,8 +881,13 @@ def _torch_cuda_runtime_dir(torch_lib: Path) -> Path | None:
     return None
 
 
+def _bundled_runtime_dir() -> Path:
+    """TensorRT and libcudart shipped next to the versioned CRI bundles."""
+    return Path(__file__).resolve().parent / "lib" / "runtime"
+
+
 def _tensorrt_lib_dirs() -> list[Path]:
-    """TensorRT 10 dirs: env override, then Docker apt path, then optional pip/host caches."""
+    """TensorRT 10 dirs: the Isaac Lab bundle, then env override, then host caches."""
     found: list[Path] = []
     seen: set[str] = set()
 
@@ -899,6 +907,8 @@ def _tensorrt_lib_dirs() -> list[Path]:
         env = os.environ.get(env_key)
         if env:
             _add(Path(env))
+
+    _add(_bundled_runtime_dir())
 
     # Isaac Lab Arena docker/setup/install_tensorrt.sh installs here.
     for candidate in (
@@ -944,7 +954,7 @@ def configure_cudacri(cudacri_dir: str | Path) -> Path:
         sys.path.insert(0, str(lib_dir))
 
     torch_lib = Path(torch.__file__).resolve().parent / "lib"
-    extra_dirs = [lib_dir, torch_lib]
+    extra_dirs = [lib_dir, _bundled_runtime_dir(), torch_lib]
     cuda_rt = _torch_cuda_runtime_dir(torch_lib)
     if cuda_rt is not None:
         extra_dirs.append(cuda_rt)
@@ -968,6 +978,7 @@ def configure_cudacri(cudacri_dir: str | Path) -> Path:
         preload.append(torch_lib / name)
         if cuda_rt is not None:
             preload.append(cuda_rt / name)
+    preload.append(_bundled_runtime_dir() / "libcudart.so.13")
     for trt_dir in _tensorrt_lib_dirs():
         preload.append(trt_dir / "libnvinfer.so.10")
         preload.append(trt_dir / "libnvonnxparser.so.10")
