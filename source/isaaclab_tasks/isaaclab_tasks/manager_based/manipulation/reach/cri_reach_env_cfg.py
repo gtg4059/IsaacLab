@@ -252,9 +252,11 @@ class CRIRewardsCfg:
         params={"asset_cfg": SceneEntityCfg("robot", body_names="ee_link"), "command_name": "ee_pose"},
     )
 
-    # Soft line at 0.96. y = 0 at or below it. Above it, y = (max CRI - 0.96) + 0.1.
-    # Crossing 1.99 rewinds the arm and does not end the episode. Weight steps
-    # from −0.5 to −15 at 48 * 2000. Return is weight * y * dt.
+    # Soft line at 0.96 on the raw CRI of the policy command, before the
+    # filter changes it. y = 0 at or below it. Above it,
+    # y = (max raw CRI - 0.96) + 0.1. Crossing 1.99 rewinds the arm and does
+    # not end the episode. Weight steps from −0.5 to −25 at 48 * 2000.
+    # Return is weight * y * dt.
     ovf_rewind_bonus = RewTerm(
         func=mdp.ovf_rewind_bonus,
         weight=-0.5,
@@ -363,7 +365,7 @@ class CRICurriculumCfg:
             "modify_fn": mdp.reward_weight_step_by_step,
             "modify_params": {
                 "switch_step": 48 * 8000,
-                "initial_weight": -0.2,
+                "initial_weight": -0.1,
                 "final_weight": -2.0,
             },
         },
