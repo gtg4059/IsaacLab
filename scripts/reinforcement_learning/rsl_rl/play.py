@@ -33,6 +33,15 @@ parser.add_argument(
 parser.set_defaults(video=True)
 parser.add_argument("--video_length", type=int, default=200, help="Length of the recorded video (in env steps).")
 parser.add_argument(
+    "--cri_trace",
+    type=int,
+    default=0,
+    help=(
+        "Record this many episodes of max CRI and the sent joint-velocity command, then stop. "
+        "Writes CSV next to the checkpoint. Does not require video."
+    ),
+)
+parser.add_argument(
     "--disable_fabric", action="store_true", default=False, help="Disable fabric and use USD I/O operations."
 )
 parser.add_argument("--num_envs", type=int, default=None, help="Number of environments to simulate.")
@@ -351,6 +360,10 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
 
     color_over = os.environ.get("SFD_CRI_LINK_COLOR") == "1"
     traj_videos = int(os.environ.get("SFD_PLAY_TRAJ_VIDEOS", "0") or "0")
+    # --cri_trace is the headless monitor. The env var still records frames too.
+    cri_trace = max(0, int(args_cli.cri_trace))
+    trace_episodes = cri_trace if cri_trace > 0 else traj_videos
+    record_frames = traj_videos > 0 and cri_trace == 0
     rewind_seek = os.environ.get("SFD_PLAY_REWIND_SEEK") == "1"
     hit_check = os.environ.get("SFD_CRI_HIT_CHECK") == "1"
     play_filter = os.environ.get("SFD_PLAY_FILTER") == "1"
@@ -411,7 +424,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     # export the trained policy to JIT and ONNX formats
     export_model_dir = os.path.join(os.path.dirname(resume_path), "exported")
 
-    if traj_videos or rewind_seek or hit_check or os.environ.get("SFD_PLAY_SAME_STARTS", "").strip():
+    if trace_episodes or rewind_seek or hit_check or os.environ.get("SFD_PLAY_SAME_STARTS", "").strip():
         print("[INFO] Skipping JIT/ONNX export for trajectory videos.")
     elif version.parse(installed_version) >= version.parse("4.0.0"):
         # use the new export functions for rsl-rl >= 4.0.0
@@ -471,31 +484,35 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         return bool(done_value)
 
     def _traj_grab() -> None:
-        frame = env.unwrapped.render()
-        if frame is None:
-            return
+        frame = None
+        if record_frames:
+            frame = env.unwrapped.render()
+            if frame is None:
+                return
         robot = env.unwrapped.scene["robot"]
         cri = robot.data.CRI.detach()
         names = list(robot.joint_names)
         index = [names.index(name) for name in traj_joint_names]
         qd = robot.data.cri_filter_qd_cmd[0, index].detach().cpu().tolist()
-        traj_frames.append(frame.copy())
+        if frame is not None:
+            traj_frames.append(frame.copy())
         traj_cri.append(float(cri.reshape(cri.shape[0], -1)[0].amax()))
         traj_qd.append([float(v) for v in qd])
 
     def _traj_flush() -> None:
-        import imageio.v2 as imageio
-
-        if not traj_frames:
+        if not traj_cri:
             return
         os.makedirs(traj_dir, exist_ok=True)
         index = len(traj_episodes) + 1
-        path = os.path.join(traj_dir, f"play_{traj_stem}_traj{index}.mp4")
-        fps = max(1, int(round(1.0 / dt)))
-        imageio.mimsave(path, list(traj_frames), fps=fps, codec="libx264", quality=8)
+        if traj_frames:
+            import imageio.v2 as imageio
+
+            path = os.path.join(traj_dir, f"play_{traj_stem}_traj{index}.mp4")
+            fps = max(1, int(round(1.0 / dt)))
+            imageio.mimsave(path, list(traj_frames), fps=fps, codec="libx264", quality=8)
+            print(f"[INFO] Trajectory video written: {path}  frames={len(traj_frames)}", flush=True)
         traj_episodes.append(list(traj_cri))
         traj_qd_episodes.append([list(row) for row in traj_qd])
-        print(f"[INFO] Trajectory video written: {path}  frames={len(traj_frames)}", flush=True)
         traj_frames.clear()
         traj_cri.clear()
         traj_qd.clear()
@@ -852,7 +869,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     # simulate environment
     while simulation_app.is_running():
         start_time = time.time()
-        if traj_videos and not traj_frames:
+        if trace_episodes and not traj_cri:
             with torch.inference_mode():
                 _traj_grab()
         # run everything in inference mode
@@ -883,7 +900,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
                 policy.reset(dones)
             else:
                 policy_nn.reset(dones)
-        if args_cli.video or cri_log_path or motion_path or clip_marks or traj_videos:
+        if args_cli.video or cri_log_path or motion_path or clip_marks or trace_episodes:
             timestep += 1
             if clip_marks:
                 active = [
@@ -915,11 +932,11 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
             # even when the viewport recorder is off.
             if clip_marks and timestep >= clip_end:
                 break
-            if traj_videos:
-                ended = _done_flag(dones) or len(traj_frames) >= 600
+            if trace_episodes:
+                ended = _done_flag(dones) or len(traj_cri) >= 600
                 if ended:
                     _traj_flush()
-                    if len(traj_episodes) >= traj_videos:
+                    if len(traj_episodes) >= trace_episodes:
                         break
                 else:
                     _traj_grab()
@@ -956,6 +973,17 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
                     vals = ",".join(f"{v:.6f}" for v in row)
                     handle.write(f"{episode},{step},{step * dt:.6f},{vals}\n")
         print(f"[INFO] Joint velocity traces written: {qd_csv}  episodes={len(traj_qd_episodes)}")
+        for episode, (cri_series, qd_series) in enumerate(zip(traj_episodes, traj_qd_episodes), start=1):
+            mid_zero = [
+                step
+                for step, (cri_value, qd_row) in enumerate(zip(cri_series, qd_series))
+                if step > 0 and abs(cri_value) <= 1.0e-8 and all(abs(v) <= 1.0e-8 for v in qd_row)
+            ]
+            print(
+                f"[INFO] CRI trace episode {episode}: steps={len(cri_series)} "
+                f"mid_zero={len(mid_zero)} steps={mid_zero}",
+                flush=True,
+            )
     if motion_path and motion_rows:
         os.makedirs(os.path.dirname(motion_path) or ".", exist_ok=True)
         if len(motion_rows) > 1:
