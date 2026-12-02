@@ -907,10 +907,11 @@ def CRI_OVF_lin(
 
 
 def ovf_rewind_bonus(env: ManagerBasedRLEnv, threshold: float = 0.96) -> torch.Tensor:
-    """Excess over the soft CRI line, plus a step of 0.1.
+    """Excess of the pre-filter CRI over the soft line, plus a step of 0.1.
 
-    ``y = 0`` at or below ``threshold``. Above it,
-    ``y = (max CRI - threshold) + 0.1``. Does not move the arm and does not
+    The CRI is the forward of the policy command, taken before the filter
+    replaces that command. ``y = 0`` at or below ``threshold``. Above it,
+    ``y = (max raw CRI - threshold) + 0.1``. Does not move the arm and does not
     read the hard-reset line on ``terminations.OVF``. A step that already
     ended pays 0. The return is ``weight * y * dt``. Weight 0 pays nothing.
     """
@@ -918,7 +919,14 @@ def ovf_rewind_bonus(env: ManagerBasedRLEnv, threshold: float = 0.96) -> torch.T
     if not hasattr(env, "_reach_spawn_joint_pos"):
         return torch.zeros(n, device=env.scene["robot"].device)
     asset: Articulation = env.scene["robot"]
-    cri, _ = torch.max(asset.data.CRI, dim=1)
+    # Penalty uses the forward of the policy command, before the filter
+    # replaces it. Without that cache, the stored sent CRI is the same value.
+    raw = getattr(asset.data, "cri_filter_raw", None)
+    cri_src = raw if isinstance(raw, torch.Tensor) else asset.data.CRI
+    if cri_src.ndim == 1:
+        cri = cri_src
+    else:
+        cri, _ = torch.max(cri_src, dim=1)
     excess = cri - float(threshold)
     crossed = excess > 0
     reset_buf = getattr(env, "reset_buf", None)

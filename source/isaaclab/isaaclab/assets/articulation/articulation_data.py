@@ -110,6 +110,8 @@ class ArticulationData:
         self._cri_filter_mode: bool = False
         self._cri_filter_delta: torch.Tensor | None = None
         self._cri_filter_cri_out: torch.Tensor | None = None
+        # Forward of the policy command, before the filter replaces it.
+        self._cri_filter_raw: torch.Tensor | None = None
         self._cri_filter_qd_cmd: torch.Tensor | None = None
         self._cri_filter_qd_rl: torch.Tensor | None = None
         # h(x) = 0 at this CRI. The sent command is the library projection.
@@ -1587,6 +1589,8 @@ class ArticulationData:
                 self._cri_filter_delta.zero_()
             if self._cri_filter_cri_out is not None:
                 self._cri_filter_cri_out.zero_()
+            if self._cri_filter_raw is not None:
+                self._cri_filter_raw.zero_()
             self._cri_filter_qd_cmd.zero_()
             self._cri_filter_qd_rl.zero_()
             if self._CRI.data is not None:
@@ -1599,6 +1603,8 @@ class ArticulationData:
                 self._cri_filter_delta[env_ids] = 0.0
             if self._cri_filter_cri_out is not None:
                 self._cri_filter_cri_out[env_ids] = 0.0
+            if self._cri_filter_raw is not None:
+                self._cri_filter_raw[env_ids] = 0.0
             self._cri_filter_qd_cmd[env_ids] = 0.0
             self._cri_filter_qd_rl[env_ids] = 0.0
             if self._CRI.data is not None:
@@ -1613,6 +1619,8 @@ class ArticulationData:
             self._cri_filter_delta.index_fill_(0, ids, 0.0)
         if self._cri_filter_cri_out is not None:
             self._cri_filter_cri_out.index_fill_(0, ids, 0.0)
+        if self._cri_filter_raw is not None:
+            self._cri_filter_raw.index_fill_(0, ids, 0.0)
         self._cri_filter_qd_cmd.index_fill_(0, ids, 0.0)
         self._cri_filter_qd_rl.index_fill_(0, ids, 0.0)
         if self._CRI.data is not None:
@@ -1849,6 +1857,8 @@ class ArticulationData:
             self._record_cri_inference_time(time.perf_counter() - wall0)
 
         cri_pre = result["cri_pre"]
+        if isinstance(cri_pre, torch.Tensor) and cri_pre.numel() > 0:
+            self._store_cri_raw(cri_pre)
         if cri_pre is None:
             logger.warning("run_cri_filter returned empty cri_pre; passthrough qd_RL")
             if (
@@ -2057,6 +2067,21 @@ class ArticulationData:
                 self._root_physx_view.count, int(self._root_physx_view.shared_metatype.dof_count), device=self.device
             )
         return self._cri_filter_qd_rl
+
+    def _store_cri_raw(self, cri_pre: torch.Tensor) -> None:
+        """Keep the policy-command CRI from before the filter changes the command."""
+        raw = cri_pre.detach()
+        if raw.dtype != torch.float32:
+            raw = raw.to(dtype=torch.float32)
+        if self._cri_filter_raw is None or self._cri_filter_raw.shape != raw.shape:
+            self._cri_filter_raw = raw.clone()
+        else:
+            self._cri_filter_raw.copy_(raw)
+
+    @property
+    def cri_filter_raw(self) -> torch.Tensor | None:
+        """CRI of the unfiltered policy command. None until the first filter call."""
+        return self._cri_filter_raw
 
     @property
     def cri_filter_pre(self) -> torch.Tensor:
