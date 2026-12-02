@@ -83,9 +83,14 @@ class JointVelocityCriFilterAction(JointVelocityAction):
 
     def process_actions(self, actions: torch.Tensor):
         super().process_actions(actions)
+        # Curriculum writes ``filter_enabled`` after startup. The DLL flag is
+        # separate and otherwise stays at the value from ``enable_cri_filter_mode``.
+        enabled = bool(self.cfg.filter_enabled)
+        if enabled != bool(self._asset.data.cri_filter_enabled):
+            self._asset.data.set_cri_filter_enabled(enabled)
         qd_rl = self._processed_actions
         cri_pre, delta, qd_cmd = self._asset.data.apply_cri_filter(qd_rl)
-        self._qd_cmd.copy_(qd_rl if not self.cfg.filter_enabled else qd_cmd)
+        self._qd_cmd.copy_(qd_rl if not enabled else qd_cmd)
         self._last_cbf_alpha = float(self._asset.data.cri_filter_cbf_alpha)
         self._last_approach_limit = float(self._asset.data.cri_filter_approach_limit)
 

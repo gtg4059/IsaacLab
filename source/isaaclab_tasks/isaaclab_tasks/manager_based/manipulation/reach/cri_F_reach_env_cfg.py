@@ -3,13 +3,13 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""UR10 CRI reach with the direction filter wired but not applied.
+"""UR10 CRI reach. The direction filter stays off until iteration 25000.
 
-Scene, robot, commands, rewards, events, terminations, and curriculum are
+Scene, robot, commands, rewards, events, and terminations are
 :class:`UR10ReachEnvCfg`. The arm action still calls ``run_cri_filter`` so the
-CRI observation stays :func:`mdp.cri_filter_pre`. ``filter_enabled`` is False,
-so the joint command is the policy velocity. Set it True to slow the whole
-linear velocity at every collision point over the limit.
+CRI observation stays :func:`mdp.cri_filter_pre`. ``filter_enabled`` is False
+until the curriculum turns it on, so early joint commands are the policy
+velocity. Play applies the filter from the first step.
 
 Launch from the IsaacLab repo root:
 
@@ -17,6 +17,7 @@ Launch from the IsaacLab repo root:
 * Play: ``./isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/play.py --task Isaac-Reach-UR10-CRI-F-Play-v0 --num_envs 1``
 """
 
+from isaaclab.managers import CurriculumTermCfg as CurrTerm
 from isaaclab.managers import ObservationGroupCfg as ObsGroup
 from isaaclab.managers import ObservationTermCfg as ObsTerm
 from isaaclab.managers import SceneEntityCfg
@@ -28,6 +29,7 @@ from isaaclab_tasks.manager_based.manipulation.reach.config.ur_10.joint_pos_env_
     UR10ReachEnvCfg,
     UR10ReachEnvCfg_PLAY,
 )
+from isaaclab_tasks.manager_based.manipulation.reach.cri_reach_env_cfg import CRICurriculumCfg
 
 
 @configclass
@@ -69,6 +71,27 @@ class CRIFObservationsCfg:
     policy: PolicyCfg = PolicyCfg()
 
 
+@configclass
+class CRIFCurriculumCfg(CRICurriculumCfg):
+    """Parent CRI schedule, plus the velocity filter after iteration 25000.
+
+    One iteration is 48 env steps, so the switch is ``48 * 25000``.
+    """
+
+    cri_filter_enabled = CurrTerm(
+        func=mdp.modify_term_cfg,
+        params={
+            "address": "actions.arm_action.filter_enabled",
+            "modify_fn": mdp.reward_weight_step_by_step,
+            "modify_params": {
+                "switch_step": 48 * 25000,
+                "initial_weight": 0.0,
+                "final_weight": 1.0,
+            },
+        },
+    )
+
+
 def _use_direction_filter(cfg) -> None:
     """Solve the CRI-level QP on every force and pressure row."""
     cfg.actions.arm_action = mdp.JointVelocityCriFilterActionCfg(
@@ -87,9 +110,10 @@ def _use_direction_filter(cfg) -> None:
 
 @configclass
 class CRIFReachEnvCfg(UR10ReachEnvCfg):
-    """:class:`UR10ReachEnvCfg` with the filter action off and :class:`CRIFObservationsCfg`."""
+    """:class:`UR10ReachEnvCfg` with the filter off until iteration 25000."""
 
     observations: CRIFObservationsCfg = CRIFObservationsCfg()
+    curriculum: CRIFCurriculumCfg = CRIFCurriculumCfg()
 
     def __post_init__(self):
         super().__post_init__()
