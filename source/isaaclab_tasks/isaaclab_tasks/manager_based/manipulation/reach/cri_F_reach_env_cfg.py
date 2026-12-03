@@ -97,7 +97,7 @@ def _use_direction_filter(cfg) -> None:
     cfg.actions.arm_action = mdp.JointVelocityCriFilterActionCfg(
         asset_name="robot",
         joint_names=[".*"],
-        scale=0.5,
+        scale=1.0,
         use_default_offset=True,
         cri_limit=0.96,
         direction_gain=0.9,

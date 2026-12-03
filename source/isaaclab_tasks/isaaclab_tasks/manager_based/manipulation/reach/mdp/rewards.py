@@ -236,7 +236,7 @@ class ReachSuccessCriteria(ManagerTermBase):
             "Metrics/reach/detour_std": self._last_detour_std,
             "Metrics/reach/midpoint_spread_m": self._last_mid_spread,
             "Metrics/reach/successes": float(clean_n),
-            "Metrics/reach/ovf_rewinds": rewind_mean,
+            "Metrics/reach/ovf_penalty": rewind_mean,
             "Metrics/reach/start_dist_m": self._last_start_dist,
             "Metrics/reach/success_time_far_s": self._last_far_time,
             "Metrics/reach/far_successes": float(far_n),

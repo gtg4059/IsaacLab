@@ -233,7 +233,7 @@ def rewind_arm_on_cri_limit(
     ``enabled`` is the curriculum toggle. After it becomes false the arm stays
     and the OVF penalty is the only response. The threshold is
     ``terminations.OVF``. Envs that reset on this step are left as the reset
-    wrote them. ``_ovf_rewind_count`` is what the reach metrics read.
+    wrote them. ``_ovf_rewind_count`` is logged as ``Metrics/reach/ovf_penalty``.
     """
     if not enabled or not hasattr(env, "_reach_spawn_joint_pos"):
         return
