@@ -317,7 +317,7 @@ class CRICurriculumCfg:
             "modify_fn": mdp.reward_weight_step_by_step,
             "modify_params": {
                 "switch_step": 48 * 3000,
-                "initial_weight": -0.2,
+                "initial_weight": -0.02,
                 "final_weight": -10.0,
             },
         },
@@ -369,7 +369,7 @@ class CRICurriculumCfg:
             "modify_fn": mdp.reward_weight_step_by_step,
             "modify_params": {
                 "switch_step": 48 * 6000,
-                "initial_weight": -0.1,
+                "initial_weight": -0.0,
                 "final_weight": -2.0,
             },
         },
