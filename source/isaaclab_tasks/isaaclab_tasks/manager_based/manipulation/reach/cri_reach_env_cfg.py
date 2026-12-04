@@ -263,8 +263,8 @@ class CRIRewardsCfg:
     # −0.5 to −25 at 48 * 2000. Return is weight * y * dt.
     ovf_rewind_bonus = RewTerm(
         func=mdp.ovf_rewind_bonus,
-        weight=-0.5,
-        params={"threshold": 1.2},
+        weight=-1.0,
+        params={"threshold": 1.1},
     )
     termination_penalty = RewTerm(func=mdp.is_terminated, weight=0.0)
     action_rate = RewTerm(func=mdp.action_rate_l2_clamped, weight=-0.1)
@@ -317,8 +317,8 @@ class CRICurriculumCfg:
             "modify_fn": mdp.reward_weight_step_by_step,
             "modify_params": {
                 "switch_step": 48 * 2000,
-                "initial_weight": -2.5,
-                "final_weight": -25.0,
+                "initial_weight": -1.0,
+                "final_weight": -10.0,
             },
         },
     )
