@@ -906,12 +906,12 @@ def CRI_OVF_lin(
     return (excess / span).clamp(max=1.0)
 
 
-def ovf_rewind_bonus(env: ManagerBasedRLEnv, threshold: float = 0.96) -> torch.Tensor:
-    """Excess of the pre-filter CRI over the soft line, plus a step of 0.1.
+def ovf_rewind_bonus(env: ManagerBasedRLEnv, threshold: float = 1.2) -> torch.Tensor:
+    """Linear excess of the pre-filter CRI over the soft line.
 
     The CRI is the forward of the policy command, taken before the filter
     replaces that command. ``y = 0`` at or below ``threshold``. Above it,
-    ``y = (max raw CRI - threshold) + 0.1``. Does not move the arm and does not
+    ``y = max raw CRI - threshold``. Does not move the arm and does not
     read the hard-reset line on ``terminations.OVF``. A step that already
     ended pays 0. The return is ``weight * y * dt``. Weight 0 pays nothing.
     """
@@ -932,7 +932,7 @@ def ovf_rewind_bonus(env: ManagerBasedRLEnv, threshold: float = 0.96) -> torch.T
     reset_buf = getattr(env, "reset_buf", None)
     if reset_buf is not None:
         crossed = crossed & ~reset_buf
-    return torch.where(crossed, excess + 0.1, torch.zeros_like(cri))
+    return torch.where(crossed, excess, torch.zeros_like(cri))
 
 
 class clean_attempt_time_bonus(ManagerTermBase):

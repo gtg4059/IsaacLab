@@ -263,7 +263,7 @@ class SIMPNetReachEnvCfg_PLAY(SIMPNetReachEnvCfg):
         self.observations.simpnet.enable_corruption = False
         self.observations.cri.enable_corruption = False
         self.observations.critic.enable_corruption = False
-        # Same rewind line as training. 0.96 is only the soft penalty, and that weight is 0 here.
+        # Same rewind line as training. 1.2 is only the soft penalty, and that weight is 0 here.
         self.terminations.OVF.params["threshold"] = 1.99
         if self.curriculum is not None and hasattr(self.curriculum, "ovf_threshold"):
             self.curriculum.ovf_threshold = None

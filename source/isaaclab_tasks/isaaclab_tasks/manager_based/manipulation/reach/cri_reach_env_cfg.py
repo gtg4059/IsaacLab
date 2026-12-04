@@ -6,8 +6,10 @@
 """CRI-aware reach environment (UR_CRI_recurr style).
 
 Episodes end on reach or the horizon. Max CRI above 1.99 rewinds the arm to
-the attempt's start pose and does not end the episode. From 0.96 up to that
-line the arm stays and the step pays the soft penalty. A horizon timeout keeps
+the attempt's start pose and does not end the episode. From 1.2 up to that
+line the arm stays and the step pays the soft penalty on the raw command.
+CRI-F leaves the filter off until 48 * 25000, then holds the sent command at
+0.96. The penalty still reads the unfiltered command. A horizon timeout keeps
 the target and restores that attempt's start pose. Reach success draws a new
 arm and a new target.
 """
@@ -252,15 +254,17 @@ class CRIRewardsCfg:
         params={"asset_cfg": SceneEntityCfg("robot", body_names="ee_link"), "command_name": "ee_pose"},
     )
 
-    # Soft line at 0.96 on the raw CRI of the policy command, before the
+    # Soft line at 1.2 on the raw CRI of the policy command, before the
     # filter changes it. y = 0 at or below it. Above it,
-    # y = (max raw CRI - 0.96) + 0.1. Crossing 1.99 rewinds the arm and does
-    # not end the episode. Weight steps from −0.5 to −25 at 48 * 2000.
-    # Return is weight * y * dt.
+    # y = max raw CRI - 1.2. Until 48 * 25000 the CRI-F filter is off, so
+    # this is the sent command. After that the filter holds the sent command
+    # at 0.96 and this term still reads the unfiltered command. Crossing
+    # 1.99 rewinds the arm and does not end the episode. Weight steps from
+    # −0.5 to −25 at 48 * 2000. Return is weight * y * dt.
     ovf_rewind_bonus = RewTerm(
         func=mdp.ovf_rewind_bonus,
         weight=-0.5,
-        params={"threshold": 0.96},
+        params={"threshold": 1.2},
     )
     termination_penalty = RewTerm(func=mdp.is_terminated, weight=0.0)
     action_rate = RewTerm(func=mdp.action_rate_l2_clamped, weight=-0.1)
@@ -406,7 +410,7 @@ class CRITerminationsCfg:
         time_out=False,
     )
     # Not an episode end. rewind_on_cri reads this threshold and returns the
-    # arm to the spawn. The soft penalty is rewards.ovf_rewind_bonus at 0.96.
+    # arm to the spawn. The soft penalty is rewards.ovf_rewind_bonus at 1.2.
     OVF = DoneTerm(
         func=mdp.cri_boundary_continue,
         params={"threshold": 1.99},

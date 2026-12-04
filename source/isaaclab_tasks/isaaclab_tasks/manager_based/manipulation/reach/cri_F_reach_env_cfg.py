@@ -5,6 +5,11 @@
 
 """UR10 CRI reach. The direction filter stays off until iteration 25000.
 
+Until ``48 * 25000`` the sent command is the policy velocity, and a raw CRI
+above 1.2 pays :func:`mdp.ovf_rewind_bonus`. After that step the filter holds
+the sent command at 0.96. The same term still reads the unfiltered command, so
+a raw peak above 1.2 keeps paying.
+
 Scene, robot, commands, rewards, events, and terminations are
 :class:`UR10ReachEnvCfg`. The arm action still calls ``run_cri_filter`` so the
 CRI observation stays :func:`mdp.cri_filter_pre`. ``filter_enabled`` is False
