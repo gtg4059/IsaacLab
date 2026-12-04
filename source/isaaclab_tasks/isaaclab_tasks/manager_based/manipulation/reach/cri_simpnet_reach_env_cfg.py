@@ -119,7 +119,7 @@ def _use_direction_filter(cfg) -> None:
     cfg.actions.arm_action = mdp.JointVelocityCriFilterActionCfg(
         asset_name="robot",
         joint_names=[".*"],
-        scale=1.0,
+        scale=2.0,
         use_default_offset=True,
         # QP barrier and the maximum CRI accepted for a sent command.
         cri_limit=0.955,
