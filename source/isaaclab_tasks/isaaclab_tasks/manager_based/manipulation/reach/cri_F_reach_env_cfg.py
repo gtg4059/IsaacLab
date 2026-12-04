@@ -89,7 +89,7 @@ class CRIFCurriculumCfg(CRICurriculumCfg):
             "address": "actions.arm_action.filter_enabled",
             "modify_fn": mdp.reward_weight_step_by_step,
             "modify_params": {
-                "switch_step": 48 * 10000,
+                "switch_step": 48 * 12000,
                 "initial_weight": 0.0,
                 "final_weight": 1.0,
             },
