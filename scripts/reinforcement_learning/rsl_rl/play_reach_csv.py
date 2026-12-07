@@ -249,6 +249,18 @@ parser.add_argument(
     help="Scale strict reach gates (distance, angle, twist) for eval. "
     "Use 2.0 for Jawale cooled gates (2 cm / 0.1 rad / twist < 0.02) from 1× cfg bases.",
 )
+parser.add_argument(
+    "--ignore_twist",
+    action="store_true",
+    default=False,
+    help="Score reach on position and orientation only. The success clock does not use twist.",
+)
+parser.add_argument(
+    "--traj_env_ids",
+    type=str,
+    default=None,
+    help="Comma-separated env indices whose trajectory CSV is written. Default writes every env.",
+)
 cli_args.add_rsl_rl_args(parser)
 AppLauncher.add_app_launcher_args(parser)
 args_cli, hydra_args = parser.parse_known_args()
@@ -476,6 +488,9 @@ def _run_one_shot_eval(
                     if write_traj:
                         robot = base_env.scene["robot"]
                         num_cri = int(robot.data.CRI.shape[1])
+                        only_env_ids = None
+                        if args_cli.traj_env_ids:
+                            only_env_ids = [int(part) for part in args_cli.traj_env_ids.split(",") if part.strip()]
                         csv_files, csv_writers = csv_utils.open_traj_csv_writers(
                             export_csv_dir,
                             base_env.num_envs,
@@ -483,6 +498,7 @@ def _run_one_shot_eval(
                             num_cri,
                             log_actions=True,
                             action_dim=int(actions.shape[-1]),
+                            only_env_ids=only_env_ids,
                         )
                     episode_reach_file, episode_reach_writer = csv_utils.open_episode_reach_csv(export_csv_dir)
                     if args_cli.max_cri_trace:
@@ -753,6 +769,9 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         for key in ("max_distance", "max_angle_rad", "max_lin_vel", "max_ang_vel"):
             if key in strict_reach_params and strict_reach_params[key] is not None:
                 strict_reach_params[key] = float(strict_reach_params[key]) * gate_factor
+    if args_cli.ignore_twist:
+        strict_reach_params["max_lin_vel"] = float("inf")
+        strict_reach_params["max_ang_vel"] = float("inf")
 
     disable_resample = not args_cli.keep_resample_on_reach
     disable_reach_success_term = not args_cli.keep_reach_success_term

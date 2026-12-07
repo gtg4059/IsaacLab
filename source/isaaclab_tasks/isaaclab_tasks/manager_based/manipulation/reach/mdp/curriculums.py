@@ -461,6 +461,25 @@ def reward_weight_step_by_step(
     return final_weight
 
 
+def reward_weight_two_steps(
+    env: ManagerBasedRLEnv,
+    env_ids: Sequence[int],
+    data: float,
+    first_step: int,
+    second_step: int,
+    initial_weight: float,
+    mid_weight: float,
+    final_weight: float,
+) -> float:
+    """Hold ``initial_weight``, then ``mid_weight`` at ``first_step``, then ``final_weight``."""
+    step = env.common_step_counter
+    if step < first_step:
+        return initial_weight
+    if step < second_step:
+        return mid_weight
+    return final_weight
+
+
 def hold_steps_by_step(
     env: ManagerBasedRLEnv,
     env_ids: Sequence[int],

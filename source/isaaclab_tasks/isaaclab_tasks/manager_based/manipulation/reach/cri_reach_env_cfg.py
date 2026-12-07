@@ -264,7 +264,7 @@ class CRIRewardsCfg:
     ovf_rewind_bonus = RewTerm(
         func=mdp.ovf_rewind_bonus,
         weight=-1.0,
-        params={"threshold": 1.1},
+        params={"threshold": 1.2},
     )
     termination_penalty = RewTerm(func=mdp.is_terminated, weight=0.0)
     action_rate = RewTerm(func=mdp.action_rate_l2_clamped, weight=-0.1)

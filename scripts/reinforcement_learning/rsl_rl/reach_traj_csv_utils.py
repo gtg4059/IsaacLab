@@ -233,6 +233,7 @@ def open_traj_csv_writers(
     log_actions: bool = False,
     action_dim: int = 0,
     file_env_ids: list[int] | None = None,
+    only_env_ids: list[int] | None = None,
 ) -> tuple[dict[int, IO[str]], dict[int, csv.DictWriter]]:
     os.makedirs(csv_dir, exist_ok=True)
     action_fields = [f"a_{i}" for i in range(action_dim)] if log_actions and action_dim > 0 else []
@@ -245,13 +246,17 @@ def open_traj_csv_writers(
         + [f"qd_{name}" for name in joint_names]
         + [f"CRI_{i}" for i in range(num_cri_points)]
     )
-    if file_env_ids is None:
-        file_env_ids = list(range(num_envs))
-    if len(file_env_ids) != num_envs:
-        raise ValueError(f"file_env_ids length {len(file_env_ids)} != num_envs {num_envs}.")
+    if only_env_ids is not None:
+        pairs = [(int(env_idx), int(env_idx)) for env_idx in only_env_ids]
+    else:
+        if file_env_ids is None:
+            file_env_ids = list(range(num_envs))
+        if len(file_env_ids) != num_envs:
+            raise ValueError(f"file_env_ids length {len(file_env_ids)} != num_envs {num_envs}.")
+        pairs = list(enumerate(file_env_ids))
     files: dict[int, IO[str]] = {}
     writers: dict[int, csv.DictWriter] = {}
-    for env_idx, file_env_id in enumerate(file_env_ids):
+    for env_idx, file_env_id in pairs:
         path = os.path.join(csv_dir, f"env_{file_env_id}_traj.csv")
         handle = open(path, "w", newline="", encoding="utf-8")
         writer = csv.DictWriter(handle, fieldnames=fieldnames)

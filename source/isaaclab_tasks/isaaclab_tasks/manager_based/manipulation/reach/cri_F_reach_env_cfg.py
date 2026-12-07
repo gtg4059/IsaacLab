@@ -3,12 +3,13 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""UR10 CRI reach. The direction filter stays off until iteration 25000.
+"""UR10 CRI reach. The direction filter stays off until iteration 12000.
 
-Until ``48 * 25000`` the sent command is the policy velocity, and a raw CRI
+Until ``48 * 12000`` the sent command is the policy velocity, and a raw CRI
 above 1.2 pays :func:`mdp.ovf_rewind_bonus`. After that step the filter holds
-the sent command at 0.96. The same term still reads the unfiltered command, so
-a raw peak above 1.2 keeps paying.
+the sent command at 0.96, the pose-tracking penalties go to 0, and the
+alive-time penalty doubles from −2 to −4. The OVF term still reads the
+unfiltered command, so a raw peak above 1.2 keeps paying.
 
 Scene, robot, commands, rewards, events, and terminations are
 :class:`UR10ReachEnvCfg`. The arm action still calls ``run_cri_filter`` so the
@@ -78,9 +79,11 @@ class CRIFObservationsCfg:
 
 @configclass
 class CRIFCurriculumCfg(CRICurriculumCfg):
-    """Parent CRI schedule, plus the velocity filter after iteration 25000.
+    """Parent CRI schedule, plus the velocity filter after iteration 12000.
 
-    One iteration is 48 env steps, so the switch is ``48 * 25000``.
+    One iteration is 48 env steps, so the switch is ``48 * 12000``. At that
+    same step the pose-tracking penalties go to 0 and the alive-time penalty
+    doubles from −2 to −4.
     """
 
     cri_filter_enabled = CurrTerm(
@@ -92,6 +95,48 @@ class CRIFCurriculumCfg(CRICurriculumCfg):
                 "switch_step": 48 * 12000,
                 "initial_weight": 0.0,
                 "final_weight": 1.0,
+            },
+        },
+    )
+    # Same step as cri_filter_enabled. Position and orientation tracking
+    # stay at their reward-cfg weights until the filter turns on.
+    end_effector_position_tracking_weight = CurrTerm(
+        func=mdp.modify_term_cfg,
+        params={
+            "address": "rewards.end_effector_position_tracking.weight",
+            "modify_fn": mdp.reward_weight_step_by_step,
+            "modify_params": {
+                "switch_step": 48 * 12000,
+                "initial_weight": -0.2,
+                "final_weight": 0.0,
+            },
+        },
+    )
+    end_effector_orientation_tracking_weight = CurrTerm(
+        func=mdp.modify_term_cfg,
+        params={
+            "address": "rewards.end_effector_orientation_tracking.weight",
+            "modify_fn": mdp.reward_weight_step_by_step,
+            "modify_params": {
+                "switch_step": 48 * 12000,
+                "initial_weight": -0.1,
+                "final_weight": 0.0,
+            },
+        },
+    )
+    # Replaces the parent schedule. −2 from iteration 6000, then twice that
+    # when the filter turns on.
+    is_alive_weight = CurrTerm(
+        func=mdp.modify_term_cfg,
+        params={
+            "address": "rewards.is_alive.weight",
+            "modify_fn": mdp.reward_weight_two_steps,
+            "modify_params": {
+                "first_step": 48 * 6000,
+                "second_step": 48 * 12000,
+                "initial_weight": 0.0,
+                "mid_weight": -2.0,
+                "final_weight": -4.0,
             },
         },
     )
