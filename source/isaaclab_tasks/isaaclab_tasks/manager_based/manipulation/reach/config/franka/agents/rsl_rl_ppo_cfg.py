@@ -7,6 +7,10 @@ from isaaclab.utils import configclass
 
 from isaaclab_rl.rsl_rl import RslRlOnPolicyRunnerCfg, RslRlPpoActorCriticCfg, RslRlPpoAlgorithmCfg
 
+from isaaclab_tasks.manager_based.manipulation.reach.config.ur_10.agents.rsl_rl_ppo_cfg import (
+    UR10ReachCRIFPPORunnerCfg,
+)
+
 
 @configclass
 class FrankaReachPPORunnerCfg(RslRlOnPolicyRunnerCfg):
@@ -37,3 +41,10 @@ class FrankaReachPPORunnerCfg(RslRlOnPolicyRunnerCfg):
         desired_kl=0.01,
         max_grad_norm=1.0,
     )
+
+
+@configclass
+class FrankaReachCRIFPPORunnerCfg(UR10ReachCRIFPPORunnerCfg):
+    """Same schedule as UR10 CRI-F. Logs go to a Franka run directory."""
+
+    experiment_name = "reach_franka_cri_f"

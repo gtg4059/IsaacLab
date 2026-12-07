@@ -289,9 +289,8 @@ class CRIRewardsCfg:
             "asset_cfg": SceneEntityCfg("robot", body_names="ee_link"),
             "max_distance": 0.05,
             "max_angle_rad": 0.05,
-            # ||(v, ω)||_2. Ignored until vel_switch_step, then this bound.
-            "max_lin_vel": 0.10,
-            "vel_switch_step": 48 * 120000,
+            # Twist gate stays off for the whole run. Arrival is position and orientation.
+            "max_lin_vel": float("inf"),
             "hold_square_max": 1,
         },
     )

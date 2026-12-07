@@ -3,7 +3,7 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""UR10 CRI reach. The direction filter stays off until iteration 12000.
+"""Shared CRI-F reach. Robot, EE body, and arm joints live in the robot configs.
 
 Until ``48 * 12000`` the sent command is the policy velocity, and a raw CRI
 above 1.2 pays :func:`mdp.ovf_rewind_bonus`. After that step the filter holds
@@ -11,18 +11,25 @@ the sent command at 0.96, the pose-tracking penalties go to 0, and the
 alive-time penalty doubles from −2 to −4. The OVF term still reads the
 unfiltered command, so a raw peak above 1.2 keeps paying.
 
-Scene, robot, commands, rewards, events, and terminations are
-:class:`UR10ReachEnvCfg`. The arm action still calls ``run_cri_filter`` so the
-CRI observation stays :func:`mdp.cri_filter_pre`. ``filter_enabled`` is False
-until the curriculum turns it on, so early joint commands are the policy
-velocity. Play applies the filter from the first step.
+The arm action calls ``run_cri_filter`` so the CRI observation stays
+:func:`mdp.cri_filter_pre`. ``filter_enabled`` is False until the curriculum
+turns it on, so early joint commands are the policy velocity. Play applies
+the filter from the first step.
+
+UR10: :class:`~isaaclab_tasks.manager_based.manipulation.reach.config.ur_10.cri_f_env_cfg.UR10CRIFReachEnvCfg`
+Franka: :class:`~isaaclab_tasks.manager_based.manipulation.reach.config.franka.cri_f_env_cfg.FrankaCRIFReachEnvCfg`
 
 Launch from the IsaacLab repo root:
 
-* Train: ``./isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/train.py --task Isaac-Reach-UR10-CRI-F-v0``
-* Play: ``./isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/play.py --task Isaac-Reach-UR10-CRI-F-Play-v0 --num_envs 1``
+* Train UR10: ``./isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/train.py --task Isaac-Reach-UR10-CRI-F-v0``
+* Play UR10: ``./isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/play.py --task Isaac-Reach-UR10-CRI-F-Play-v0 --num_envs 1``
+* Train Franka: ``./isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/train.py --task Isaac-Reach-Franka-CRI-F-v0``
+* Play Franka: ``./isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/play.py --task Isaac-Reach-Franka-CRI-F-Play-v0 --num_envs 1``
 """
 
+from dataclasses import MISSING
+
+from isaaclab.envs import ManagerBasedRLEnvCfg
 from isaaclab.managers import CurriculumTermCfg as CurrTerm
 from isaaclab.managers import ObservationGroupCfg as ObsGroup
 from isaaclab.managers import ObservationTermCfg as ObsTerm
@@ -31,16 +38,21 @@ from isaaclab.utils import configclass
 from isaaclab.utils.noise import AdditiveUniformNoiseCfg as Unoise
 
 import isaaclab_tasks.manager_based.manipulation.reach.mdp as mdp
-from isaaclab_tasks.manager_based.manipulation.reach.config.ur_10.joint_pos_env_cfg import (
-    UR10ReachEnvCfg,
-    UR10ReachEnvCfg_PLAY,
+from isaaclab_tasks.manager_based.manipulation.reach.cri_reach_env_cfg import (
+    CRIActionsCfg,
+    CRIEventCfg,
+    CRIReachSceneCfg,
+    CRIRewardsCfg,
+    CRITerminationsCfg,
 )
-from isaaclab_tasks.manager_based.manipulation.reach.cri_reach_env_cfg import CRICurriculumCfg
 
 
 @configclass
 class CRIFObservationsCfg:
-    """Policy observation for CRI-F. Actor and critic share this group."""
+    """Policy observation for CRI-F. Actor and critic share this group.
+
+    EE and arm-link names are the UR10 defaults. Each robot config replaces them.
+    """
 
     @configclass
     class PolicyCfg(ObsGroup):
@@ -53,7 +65,7 @@ class CRIFObservationsCfg:
         CRI = ObsTerm(func=mdp.cri_filter_pre)
         joint_pos = ObsTerm(func=mdp.joint_pos, noise=Unoise(n_min=-0.001, n_max=0.001))
         joint_vel = ObsTerm(func=mdp.joint_vel, noise=Unoise(n_min=-0.001, n_max=0.001))
-        # Base-frame linear velocity of each arm link and the EE. Shape (num_envs, 21).
+        # Base-frame linear velocity of each arm link and the EE.
         link_lin_vel = ObsTerm(
             func=mdp.link_lin_vel_b,
             params={
@@ -78,14 +90,52 @@ class CRIFObservationsCfg:
 
 
 @configclass
-class CRIFCurriculumCfg(CRICurriculumCfg):
-    """Parent CRI schedule, plus the velocity filter after iteration 12000.
+class CRIFCommandsCfg:
+    """Polar pose commands. Body names and angle ranges depend on the robot."""
 
-    One iteration is 48 env steps, so the switch is ``48 * 12000``. At that
-    same step the pose-tracking penalties go to 0 and the alive-time penalty
-    doubles from −2 to −4.
+    ee_pose = mdp.UniformPoseTrigCommandCfg(
+        asset_name="robot",
+        body_name=MISSING,
+        origin_body_name=MISSING,
+        debug_vis=False,
+        resampling_time_range=(48, 48),
+        # Timeout keeps this target. Reach success draws a new one.
+        keep_command_until_success=True,
+        ranges=mdp.UniformPoseTrigCommandCfg.PolarRanges(
+            pos_th=MISSING,
+            # Horizontal cylinder r<0.35 is excluded via pos_r min. max_pos_norm clips
+            # the (r, z) box to a 1 m ball about the origin body. pos_z is metres above
+            # that body (mount).
+            pos_r=(0.4, 1.1),
+            pos_z=(0.2, 1.0),
+            max_pos_norm=1.0,
+            roll=MISSING,
+            pitch=MISSING,
+            yaw=MISSING,
+        ),
+    )
+
+
+@configclass
+class CRIFCurriculumCfg:
+    """CRI-F schedule. One iteration is 48 env steps.
+
+    The filter turns on at ``48 * 12000``. At that step the pose-tracking
+    penalties go to 0 and the alive-time penalty doubles from −2 to −4.
     """
 
+    ovf_rewind_bonus_weight = CurrTerm(
+        func=mdp.modify_term_cfg,
+        params={
+            "address": "rewards.ovf_rewind_bonus.weight",
+            "modify_fn": mdp.reward_weight_step_by_step,
+            "modify_params": {
+                "switch_step": 48 * 3000,
+                "initial_weight": -0.02,
+                "final_weight": -10.0,
+            },
+        },
+    )
     cri_filter_enabled = CurrTerm(
         func=mdp.modify_term_cfg,
         params={
@@ -124,8 +174,7 @@ class CRIFCurriculumCfg(CRICurriculumCfg):
             },
         },
     )
-    # Replaces the parent schedule. −2 from iteration 6000, then twice that
-    # when the filter turns on.
+    # −2 from iteration 6000, then twice that when the filter turns on.
     is_alive_weight = CurrTerm(
         func=mdp.modify_term_cfg,
         params={
@@ -142,11 +191,16 @@ class CRIFCurriculumCfg(CRICurriculumCfg):
     )
 
 
-def _use_direction_filter(cfg) -> None:
-    """Solve the CRI-level QP on every force and pressure row."""
+def apply_cri_f(cfg, *, joint_names: list[str], ee_body: str, arm_links: list[str] | tuple[str, ...]) -> None:
+    """Solve the CRI-level QP on every force and pressure row.
+
+    ``filter_enabled`` stays false so training sends the policy velocity until
+    the curriculum turns the filter on. ``ee_body`` and ``arm_links`` replace
+    the observation defaults for this robot.
+    """
     cfg.actions.arm_action = mdp.JointVelocityCriFilterActionCfg(
         asset_name="robot",
-        joint_names=[".*"],
+        joint_names=list(joint_names),
         scale=2.0,
         use_default_offset=True,
         cri_limit=0.96,
@@ -156,32 +210,41 @@ def _use_direction_filter(cfg) -> None:
         strong_target=0.0095,
         filter_enabled=False,
     )
+    cfg.observations.policy.ee_pose_error.params["asset_cfg"].body_names = [ee_body]
+    cfg.observations.policy.link_lin_vel.params["asset_cfg"].body_names = list(arm_links)
+
+
+def apply_cri_f_play(cfg) -> None:
+    """Play: filter from the first step, and a CRI crossing does not rewind."""
+    cfg.actions.arm_action.filter_enabled = True
+    if hasattr(cfg.events, "rewind_on_cri"):
+        cfg.events.rewind_on_cri.params["enabled"] = False
+    # A timeout does not restore the attempt's spawn.
+    cfg.events.reset_robot_joints.params["keep_failed_spawn"] = False
 
 
 @configclass
-class CRIFReachEnvCfg(UR10ReachEnvCfg):
-    """:class:`UR10ReachEnvCfg` with the filter off until iteration 25000."""
+class CRIFReachEnvCfg(ManagerBasedRLEnvCfg):
+    """CRI-F reach. The robot is unset.
 
+    Scene, rewards, events, and terminations are the CRI reach managers used
+    as fields. Commands are :class:`CRIFCommandsCfg`. Subclasses set the
+    tracked body, the origin body, and the angle ranges.
+    """
+
+    scene: CRIReachSceneCfg = CRIReachSceneCfg(num_envs=8192, env_spacing=2.5)
     observations: CRIFObservationsCfg = CRIFObservationsCfg()
+    actions: CRIActionsCfg = CRIActionsCfg()
+    commands: CRIFCommandsCfg = CRIFCommandsCfg()
+    rewards: CRIRewardsCfg = CRIRewardsCfg()
+    terminations: CRITerminationsCfg = CRITerminationsCfg()
+    events: CRIEventCfg = CRIEventCfg()
     curriculum: CRIFCurriculumCfg = CRIFCurriculumCfg()
 
     def __post_init__(self):
-        super().__post_init__()
-        _use_direction_filter(self)
-
-
-@configclass
-class CRIFReachEnvCfg_PLAY(UR10ReachEnvCfg_PLAY):
-    """Play variant. The hard CRI filter is applied. No spawn rewind."""
-
-    observations: CRIFObservationsCfg = CRIFObservationsCfg()
-
-    def __post_init__(self):
-        super().__post_init__()
-        _use_direction_filter(self)
-        self.actions.arm_action.filter_enabled = True
-        # Soft regime: a CRI crossing does not pull the arm back to the spawn,
-        # and a timeout does not restore that spawn.
-        if hasattr(self.events, "rewind_on_cri"):
-            self.events.rewind_on_cri.params["enabled"] = False
-        self.events.reset_robot_joints.params["keep_failed_spawn"] = False
+        self.k = 3.2
+        self.decimation = 4
+        self.sim.render_interval = self.decimation
+        self.episode_length_s = 10 * self.k
+        self.viewer.eye = (3.5, 3.5, 3.5)
+        self.sim.dt = 1.0 / 60.0
