@@ -48,6 +48,14 @@ class JointVelocitySplineOffsetActionCfg(JointVelocityActionCfg):
     class_type: type[ActionTerm] = JointVelocitySplineOffsetAction
 
 
+def _filtered_ovf_mean(excess_sum: torch.Tensor, count: torch.Tensor) -> torch.Tensor:
+    """Mean per-step excess on envs where the filter actually ran."""
+    active = count > 0
+    if not bool(active.any()):
+        return excess_sum.new_zeros(())
+    return torch.mean(excess_sum[active] / count[active])
+
+
 class JointVelocityCriFilterAction(JointVelocityAction):
     """Joint velocity action that slides on the force and pressure boundaries.
 
@@ -78,6 +86,8 @@ class JointVelocityCriFilterAction(JointVelocityAction):
         self._ep_delta_sum = torch.zeros(n, device=device)
         self._ep_delta_max = torch.zeros(n, device=device)
         self._ep_max_cri_pre = torch.zeros(n, device=device)
+        self._ep_filtered_ovf_sum = torch.zeros(n, device=device)
+        self._ep_filtered_count = torch.zeros(n, device=device)
         self._last_cbf_alpha = float(cfg.cbf_alpha)
         self._last_approach_limit = float(self._asset.data.cri_filter_approach_limit)
 
@@ -102,6 +112,12 @@ class JointVelocityCriFilterAction(JointVelocityAction):
         delta = delta.to(dtype=self._ep_delta_sum.dtype)
         self._ep_delta_sum += delta
         self._ep_delta_max = torch.maximum(self._ep_delta_max, delta)
+        if enabled:
+            # Realized state, after the filtered command. Not a reward.
+            peak = self._asset.data.realized_motion_cri_peak()
+            excess = (peak - float(self.cfg.cri_limit)).clamp(min=0.0)
+            self._ep_filtered_ovf_sum += excess.to(dtype=self._ep_filtered_ovf_sum.dtype)
+            self._ep_filtered_count += 1.0
 
     def apply_actions(self):
         self._asset.set_joint_velocity_target(self._qd_cmd, joint_ids=self._joint_ids)
@@ -132,12 +148,19 @@ class JointVelocityCriFilterAction(JointVelocityAction):
             "Episode_CRI_Filter/solves_per_step": torch.tensor(
                 float(self._asset.data.cri_filter_solves_per_step), device=self.device, dtype=torch.float32
             ),
+            # Mean excess of the realized joint-state CRI over cri_limit while
+            # the filter is on. Pre-filter overflow stays in ovf_rewind_bonus.
+            "Episode_CRI_Filter/filtered_ovf": _filtered_ovf_mean(
+                self._ep_filtered_ovf_sum[env_ids], self._ep_filtered_count[env_ids]
+            ),
         }
         self._qd_cmd[env_ids] = 0.0
         self._ep_count[env_ids] = 0.0
         self._ep_delta_sum[env_ids] = 0.0
         self._ep_delta_max[env_ids] = 0.0
         self._ep_max_cri_pre[env_ids] = 0.0
+        self._ep_filtered_ovf_sum[env_ids] = 0.0
+        self._ep_filtered_count[env_ids] = 0.0
         return extras
 
 
@@ -202,6 +225,8 @@ class JointPositionCriFilterAction(RelativeJointPositionAction):
         self._ep_delta_sum = torch.zeros(n, device=device)
         self._ep_delta_max = torch.zeros(n, device=device)
         self._ep_max_cri_pre = torch.zeros(n, device=device)
+        self._ep_filtered_ovf_sum = torch.zeros(n, device=device)
+        self._ep_filtered_count = torch.zeros(n, device=device)
         self._last_cbf_alpha = float(cfg.cbf_alpha)
         self._last_approach_limit = float(self._asset.data.cri_filter_approach_limit)
 
@@ -210,8 +235,9 @@ class JointPositionCriFilterAction(RelativeJointPositionAction):
         dq_rl = self._processed_actions
         dt = self._env.step_dt
         qd_nom = dq_rl / dt
+        enabled = bool(self.cfg.filter_enabled)
         cri_pre, delta, qd_cmd = self._asset.data.apply_cri_filter(qd_nom)
-        qd_out = qd_nom if not self.cfg.filter_enabled else qd_cmd
+        qd_out = qd_nom if not enabled else qd_cmd
         q = self._asset.data.joint_pos[:, self._joint_ids]
         self._q_cmd.copy_(q + qd_out * dt)
         self._last_cbf_alpha = float(self._asset.data.cri_filter_cbf_alpha)
@@ -225,6 +251,11 @@ class JointPositionCriFilterAction(RelativeJointPositionAction):
         delta = delta.to(dtype=self._ep_delta_sum.dtype)
         self._ep_delta_sum += delta
         self._ep_delta_max = torch.maximum(self._ep_delta_max, delta)
+        if enabled:
+            peak = self._asset.data.realized_motion_cri_peak()
+            excess = (peak - float(self.cfg.cri_limit)).clamp(min=0.0)
+            self._ep_filtered_ovf_sum += excess.to(dtype=self._ep_filtered_ovf_sum.dtype)
+            self._ep_filtered_count += 1.0
 
     def apply_actions(self):
         self._asset.set_joint_position_target(self._q_cmd, joint_ids=self._joint_ids)
@@ -255,12 +286,17 @@ class JointPositionCriFilterAction(RelativeJointPositionAction):
             "Episode_CRI_Filter/solves_per_step": torch.tensor(
                 float(self._asset.data.cri_filter_solves_per_step), device=self.device, dtype=torch.float32
             ),
+            "Episode_CRI_Filter/filtered_ovf": _filtered_ovf_mean(
+                self._ep_filtered_ovf_sum[env_ids], self._ep_filtered_count[env_ids]
+            ),
         }
         self._q_cmd[env_ids] = 0.0
         self._ep_count[env_ids] = 0.0
         self._ep_delta_sum[env_ids] = 0.0
         self._ep_delta_max[env_ids] = 0.0
         self._ep_max_cri_pre[env_ids] = 0.0
+        self._ep_filtered_ovf_sum[env_ids] = 0.0
+        self._ep_filtered_count[env_ids] = 0.0
         return extras
 
 

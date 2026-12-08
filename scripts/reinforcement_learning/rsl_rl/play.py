@@ -360,6 +360,9 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
 
     color_over = os.environ.get("SFD_CRI_LINK_COLOR") == "1"
     traj_videos = int(os.environ.get("SFD_PLAY_TRAJ_VIDEOS", "0") or "0")
+    fail_only = os.environ.get("SFD_PLAY_FAIL_ONLY") == "1"
+    fail_limit = max(1, int(os.environ.get("SFD_PLAY_FAIL_SEARCH", "800") or "800"))
+    fail_seen = 0
     # --cri_trace is the headless monitor. The env var still records frames too.
     cri_trace = max(0, int(args_cli.cri_trace))
     trace_episodes = cri_trace if cri_trace > 0 else traj_videos
@@ -460,8 +463,12 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     traj_frames: list = []
     traj_cri: list[float] = []
     traj_qd: list[list[float]] = []
+    traj_ee: list[list[float]] = []
+    traj_q: list[torch.Tensor] = []
+    traj_cmd: list[torch.Tensor] = []
     traj_episodes: list[list[float]] = []
     traj_qd_episodes: list[list[list[float]]] = []
+    traj_ee_episodes: list[list[list[float]]] = []
     traj_joint_names = (
         "shoulder_pan_joint",
         "shoulder_lift_joint",
@@ -483,9 +490,19 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
             return bool(done_value.flatten()[0].item())
         return bool(done_value)
 
-    def _traj_grab() -> None:
+    def _traj_clear() -> None:
+        traj_frames.clear()
+        traj_cri.clear()
+        traj_qd.clear()
+        traj_ee.clear()
+        traj_q.clear()
+        traj_cmd.clear()
+
+    def _traj_grab(render: bool = True) -> None:
+        from isaaclab.utils.math import quat_error_magnitude
+
         frame = None
-        if record_frames:
+        if record_frames and render:
             frame = env.unwrapped.render()
             if frame is None:
                 return
@@ -498,6 +515,36 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
             traj_frames.append(frame.copy())
         traj_cri.append(float(cri.reshape(cri.shape[0], -1)[0].amax()))
         traj_qd.append([float(v) for v in qd])
+        command = env.unwrapped.command_manager.get_term("ee_pose")
+        ee_idx = robot.find_bodies(command.cfg.body_name)[0][0]
+        ee = robot.data.body_pos_w[0, ee_idx] - command.origin_pos_w[0]
+        goal = command.pose_command_w[0, :3] - command.origin_pos_w[0]
+        angle = quat_error_magnitude(
+            robot.data.body_quat_w[0, ee_idx].unsqueeze(0),
+            command.pose_command_w[0, 3:].unsqueeze(0),
+        )
+        traj_ee.append(
+            [float(v) for v in ee.detach().cpu()]
+            + [float(v) for v in goal.detach().cpu()]
+            + [float(angle)]
+        )
+        traj_q.append(robot.data.joint_pos[0].detach().cpu().clone())
+        traj_cmd.append(command.pose_command_w[0].detach().cpu().clone())
+
+    def _render_saved_motion() -> None:
+        robot = env.unwrapped.scene["robot"]
+        command = env.unwrapped.command_manager.get_term("ee_pose")
+        device = robot.data.joint_pos.device
+        velocity = torch.zeros(1, robot.num_joints, device=device)
+        for position, pose in zip(traj_q, traj_cmd):
+            robot.write_joint_state_to_sim(position.to(device).unsqueeze(0), velocity)
+            command.pose_command_w[0] = pose.to(device)
+            env.unwrapped.sim.forward()
+            robot.update(dt)
+            command._debug_vis_callback(None)
+            frame = env.unwrapped.render()
+            if frame is not None:
+                traj_frames.append(frame.copy())
 
     def _traj_flush() -> None:
         if not traj_cri:
@@ -513,9 +560,8 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
             print(f"[INFO] Trajectory video written: {path}  frames={len(traj_frames)}", flush=True)
         traj_episodes.append(list(traj_cri))
         traj_qd_episodes.append([list(row) for row in traj_qd])
-        traj_frames.clear()
-        traj_cri.clear()
-        traj_qd.clear()
+        traj_ee_episodes.append([list(row) for row in traj_ee])
+        _traj_clear()
     motion_path = os.environ.get("SFD_PLAY_MOTION_TXT")
     motion_rows: list[tuple[float, list[float], list[float], int]] = []
     motion_joint_names = (
@@ -871,7 +917,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         start_time = time.time()
         if trace_episodes and not traj_cri:
             with torch.inference_mode():
-                _traj_grab()
+                _traj_grab(render=not fail_only)
         # run everything in inference mode
         with torch.inference_mode():
             base = env.unwrapped
@@ -935,11 +981,28 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
             if trace_episodes:
                 ended = _done_flag(dones) or len(traj_cri) >= 600
                 if ended:
-                    _traj_flush()
-                    if len(traj_episodes) >= trace_episodes:
-                        break
+                    timed_out = bool(base.termination_manager.time_outs[0].item())
+                    if fail_only and not timed_out:
+                        fail_seen += 1
+                        if fail_seen % 25 == 0:
+                            print(f"[INFO] Fail search skipped {fail_seen} reaches", flush=True)
+                        _traj_clear()
+                        if fail_seen >= fail_limit:
+                            print(f"[INFO] No timeout in {fail_limit} episodes", flush=True)
+                            break
+                    else:
+                        if fail_only:
+                            print(
+                                f"[INFO] Timeout after {fail_seen} reaches, steps={len(traj_q)}",
+                                flush=True,
+                            )
+                            with torch.inference_mode():
+                                _render_saved_motion()
+                        _traj_flush()
+                        if len(traj_episodes) >= trace_episodes:
+                            break
                 else:
-                    _traj_grab()
+                    _traj_grab(render=not fail_only)
             elif not clip_marks and timestep >= args_cli.video_length:
                 break
 
@@ -973,6 +1036,14 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
                     vals = ",".join(f"{v:.6f}" for v in row)
                     handle.write(f"{episode},{step},{step * dt:.6f},{vals}\n")
         print(f"[INFO] Joint velocity traces written: {qd_csv}  episodes={len(traj_qd_episodes)}")
+        ee_csv = os.path.join(traj_dir, f"play_{traj_stem}_ee.csv")
+        with open(ee_csv, "w", encoding="utf-8") as handle:
+            handle.write("episode,step,time_s,ee_x,ee_y,ee_z,goal_x,goal_y,goal_z,angle_rad\n")
+            for episode, series in enumerate(traj_ee_episodes, start=1):
+                for step, row in enumerate(series):
+                    vals = ",".join(f"{v:.6f}" for v in row)
+                    handle.write(f"{episode},{step},{step * dt:.6f},{vals}\n")
+        print(f"[INFO] EE traces written: {ee_csv}  episodes={len(traj_ee_episodes)}")
         for episode, (cri_series, qd_series) in enumerate(zip(traj_episodes, traj_qd_episodes), start=1):
             mid_zero = [
                 step

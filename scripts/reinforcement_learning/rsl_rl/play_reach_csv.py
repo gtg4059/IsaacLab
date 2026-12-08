@@ -190,6 +190,13 @@ parser.add_argument(
     "rest-to-rest cubic start and set ee_pose to the logged command.",
 )
 parser.add_argument(
+    "--khu_zip",
+    type=str,
+    default=None,
+    help="Case_7 KHU_Recommend zip. Env i starts at Path_i joint position and "
+    "targets the end-effector pose of that path's final joints.",
+)
+parser.add_argument(
     "--no_ovf",
     action="store_true",
     default=False,
@@ -291,7 +298,7 @@ from isaaclab.envs import (
 from isaaclab.managers import SceneEntityCfg
 from isaaclab.utils.assets import retrieve_file_path
 from isaaclab.utils.dict import print_dict
-from isaaclab.utils.math import combine_frame_transforms, quat_error_magnitude, quat_mul
+from isaaclab.utils.math import combine_frame_transforms, quat_error_magnitude, quat_mul, subtract_frame_transforms
 from isaaclab.utils.seed import configure_seed
 from isaaclab_tasks.manager_based.manipulation.reach.mdp.observations import command_origin_pose_w
 from isaaclab_tasks.manager_based.manipulation.reach.mdp.rewards import _body_idx_single
@@ -415,6 +422,152 @@ def _apply_fixed_tasks(base_env: ManagerBasedRLEnv, traj_dir: str) -> None:
     )
 
 
+_KHU_ARM = (
+    "shoulder_pan_joint",
+    "shoulder_lift_joint",
+    "elbow_joint",
+    "wrist_1_joint",
+    "wrist_2_joint",
+    "wrist_3_joint",
+)
+_KHU_POS = [f"Position_{i}" for i in range(2, 8)]
+_KHU_CACHE: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
+
+
+def _load_khu_endpoints(zip_path: str, n_env: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """First and last arm joints, and the logged spline duration, for each path."""
+    import zipfile
+
+    q0 = np.zeros((n_env, 6), dtype=np.float64)
+    q1 = np.zeros((n_env, 6), dtype=np.float64)
+    duration = np.zeros(n_env, dtype=np.float64)
+    with zipfile.ZipFile(zip_path) as archive:
+        for env_idx in range(n_env):
+            name = (
+                f"KHU_Example_Output/Path_{env_idx}/KHU_Recommend/"
+                "KHU_Collision_Risk_Analyze_Result.csv"
+            )
+            with archive.open(name) as raw:
+                header = raw.readline().decode("utf-8").strip().split(",")
+                time_i = header.index("Time")
+                pos_i = [header.index(col) for col in _KHU_POS]
+                first = raw.readline().decode("utf-8").strip()
+                last = first
+                for line in raw:
+                    text = line.decode("utf-8").strip()
+                    if text:
+                        last = text
+            first_vals = first.split(",")
+            last_vals = last.split(",")
+            q0[env_idx] = [float(first_vals[i]) for i in pos_i]
+            q1[env_idx] = [float(last_vals[i]) for i in pos_i]
+            duration[env_idx] = float(last_vals[time_i])
+            if env_idx % 1024 == 0:
+                print(f"[INFO] KHU endpoints {env_idx}/{n_env}", flush=True)
+    print(
+        f"[INFO] KHU spline duration mean={duration.mean():.3f}s "
+        f"median={float(np.median(duration)):.3f}s",
+        flush=True,
+    )
+    return q0, q1, duration
+
+
+def _khu_endpoints(n_env: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    global _KHU_CACHE
+    if _KHU_CACHE is None:
+        _KHU_CACHE = _load_khu_endpoints(args_cli.khu_zip, n_env)
+    if _KHU_CACHE[0].shape[0] != n_env:
+        raise ValueError(f"--khu_zip was loaded for {_KHU_CACHE[0].shape[0]} envs, not {n_env}.")
+    return _KHU_CACHE
+
+
+def _apply_khu_tasks(base_env: ManagerBasedRLEnv) -> None:
+    """Start at each KHU path's first joints. Target is the FK pose of its last joints."""
+    q0_np, q1_np, _duration = _khu_endpoints(base_env.num_envs)
+    robot = base_env.scene["robot"]
+    names = list(robot.joint_names)
+    arm_ids = [names.index(name) for name in _KHU_ARM]
+    q_start = robot.data.joint_pos.clone()
+    q_goal = robot.data.joint_pos.clone()
+    q_start[:, arm_ids] = torch.as_tensor(q0_np, device=base_env.device, dtype=q_start.dtype)
+    q_goal[:, arm_ids] = torch.as_tensor(q1_np, device=base_env.device, dtype=q_goal.dtype)
+    zeros = torch.zeros_like(q_goal)
+    robot.write_joint_state_to_sim(q_goal, zeros)
+    robot.write_data_to_sim()
+    base_env.sim.forward()
+    robot.update(0.0)
+    ee_term = base_env.command_manager.get_term("ee_pose")
+    pos_b, quat_b = subtract_frame_transforms(
+        ee_term.origin_pos_w,
+        ee_term.origin_quat_w,
+        robot.data.body_pos_w[:, ee_term.body_idx],
+        robot.data.body_quat_w[:, ee_term.body_idx],
+    )
+    robot.write_joint_state_to_sim(q_start, zeros)
+    robot.set_joint_position_target(q_start)
+    robot.set_joint_velocity_target(zeros)
+    robot.write_data_to_sim()
+    base_env.sim.forward()
+    robot.update(0.0)
+    if hasattr(base_env, "_reach_spawn_joint_pos"):
+        base_env._reach_spawn_joint_pos[:] = q_start
+        base_env._reach_spawn_joint_vel[:] = zeros
+    ee_term.pose_command_b[:, :3] = pos_b
+    ee_term.pose_command_b[:, 3:] = quat_b
+    ee_term.time_left[:] = 1.0e6
+    ee_term._update_metrics()
+    print(
+        f"[INFO] KHU tasks: env 0 q0 {q_start[0, arm_ids].detach().cpu().tolist()} "
+        f"goal xyz {pos_b[0].detach().cpu().tolist()}",
+        flush=True,
+    )
+
+
+def _write_khu_time_compare(export_csv_dir: str) -> None:
+    if _KHU_CACHE is None:
+        return
+    duration = _KHU_CACHE[2]
+    episode_path = os.path.join(export_csv_dir, "episode_reach.csv")
+    rows = list(csv.DictReader(open(episode_path, newline="", encoding="utf-8")))
+    by_env = {int(row["env_idx"]): row for row in rows}
+    out_path = os.path.join(export_csv_dir, "time_compare.csv")
+    policy_t = []
+    spline_t = []
+    reached_policy = []
+    reached_spline = []
+    with open(out_path, "w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(
+            ["env_idx", "reached", "policy_time_s", "spline_time_s", "policy_minus_spline_s", "policy_over_spline"]
+        )
+        for env_idx in range(duration.shape[0]):
+            row = by_env.get(env_idx)
+            if row is None:
+                continue
+            learn = float(row["ended_at_s"])
+            spline = float(duration[env_idx])
+            ratio = learn / spline if spline > 0 else float("nan")
+            writer.writerow(
+                [env_idx, row["reached"], f"{learn:.6f}", f"{spline:.6f}", f"{learn - spline:.6f}", f"{ratio:.6f}"]
+            )
+            if row["reached"] == "1":
+                policy_t.append(learn)
+                spline_t.append(spline)
+                reached_policy.append(learn)
+                reached_spline.append(spline)
+    if reached_policy:
+        policy_a = np.array(reached_policy)
+        spline_a = np.array(reached_spline)
+        print(
+            "[INFO] Paired time on reaches: "
+            f"n={policy_a.size} policy_mean={policy_a.mean():.3f}s spline_mean={spline_a.mean():.3f}s "
+            f"mean_diff={float((policy_a - spline_a).mean()):.3f}s "
+            f"median_ratio={float(np.median(policy_a / spline_a)):.3f}",
+            flush=True,
+        )
+    print(f"[INFO] Paired times: {out_path}", flush=True)
+
+
 def _run_one_shot_eval(
     *,
     env: RslRlVecEnvWrapper,
@@ -431,7 +584,9 @@ def _run_one_shot_eval(
     """Run P2P-style one-shot eval for the current reset state; write CSVs under export_csv_dir."""
     # Re-pin RNGs at the start of every seed so multi-seed / repeat runs are reproducible.
     _configure_eval_rng(eval_seed)
-    if args_cli.task_traj_dir:
+    if args_cli.khu_zip:
+        _apply_khu_tasks(base_env)
+    elif args_cli.task_traj_dir:
         _apply_fixed_tasks(base_env, args_cli.task_traj_dir)
 
     dt = base_env.step_dt
@@ -704,6 +859,8 @@ def _run_one_shot_eval(
         )
     print(f"[INFO] Per-episode CSV: {os.path.abspath(episode_path)}")
     print(f"[INFO] Aggregate CSV: {summary_path}")
+    if args_cli.khu_zip:
+        _write_khu_time_compare(export_csv_dir)
 
     return {
         "seed": eval_seed,
@@ -815,7 +972,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     )
     # Fixed c-spline tasks are compared as continuous motion. A rewind would
     # replace the learned path with the spawn pose.
-    if args_cli.task_traj_dir and hasattr(getattr(env_cfg, "events", None), "rewind_on_cri"):
+    if (args_cli.task_traj_dir or args_cli.khu_zip) and hasattr(getattr(env_cfg, "events", None), "rewind_on_cri"):
         env_cfg.events.rewind_on_cri.params["enabled"] = False
         print("[INFO] Fixed-task rollout: rewind_on_cri disabled.", flush=True)
 

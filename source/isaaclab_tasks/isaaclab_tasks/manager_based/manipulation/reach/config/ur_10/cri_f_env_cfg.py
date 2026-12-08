@@ -6,6 +6,7 @@
 """UR10 CRI-F reach. Robot, command ranges, and the IK start live here."""
 
 import math
+import os
 
 from isaaclab.utils import configclass
 
@@ -35,7 +36,10 @@ _UR10_ARM_JOINTS: tuple[str, ...] = (
 
 # True: one ee_link pose in the command ranges, then IK.
 # False: the joint-offset ranges in _UR10_JOINT_POSITION_RANGE.
+# UR10_START_IK=0 or 1 overrides this for a single process.
 _UR10_START_IK = False
+if os.environ.get("UR10_START_IK") in ("0", "1"):
+    _UR10_START_IK = os.environ["UR10_START_IK"] == "1"
 
 _UR10_JOINT_POSITION_RANGE: dict[str, tuple[float, float]] = {
     "shoulder_pan_joint": (-math.pi, math.pi),

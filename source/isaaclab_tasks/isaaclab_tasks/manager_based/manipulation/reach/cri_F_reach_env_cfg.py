@@ -9,7 +9,9 @@ Until ``48 * 12000`` the sent command is the policy velocity, and a raw CRI
 above 1.2 pays :func:`mdp.ovf_rewind_bonus`. After that step the filter holds
 the sent command at 0.96, the pose-tracking penalties go to 0, and the
 alive-time penalty doubles from −2 to −4. The OVF term still reads the
-unfiltered command, so a raw peak above 1.2 keeps paying.
+unfiltered command, so a raw peak above 1.2 keeps paying. Realized joint-state
+CRI above the filter limit is logged as ``Episode_CRI_Filter/filtered_ovf``
+and is not a reward.
 
 The arm action calls ``run_cri_filter`` so the CRI observation stays
 :func:`mdp.cri_filter_pre`. ``filter_enabled`` is False until the curriculum

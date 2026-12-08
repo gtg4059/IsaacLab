@@ -1751,6 +1751,23 @@ class ArticulationData:
             qd = qd.reshape_as(q_in)
         return self.solver.RunSolver_CUDA_CRI_AtMotionState(q_in, self._cri_dll_qd(qd))
 
+    def realized_motion_cri_peak(self) -> torch.Tensor:
+        """Max collision-point CRI of the current joint state.
+
+        This is the arm after the command has been executed, not the pre-filter
+        policy forward stored in ``cri_filter_raw``. Near-zero joint speed is 0.
+        The observation cache is left unchanged.
+        """
+        q_in, qd_in = self._cri_input_tensors()
+        n_rows = int(q_in.shape[0])
+        cri = self.solver.RunSolver_CUDA_CRI_AtMotionState(q_in, self._cri_dll_qd(qd_in))
+        if cri is None:
+            return torch.zeros(n_rows, device=q_in.device)
+        peak = self._cri_row_peak(cri, n_rows)
+        speed = torch.linalg.norm(qd_in, dim=-1)
+        eps = float(os.environ.get("SFD_CRI_ZERO_VEL_EPS", "1e-6"))
+        return torch.where(speed <= eps, torch.zeros_like(peak), peak)
+
     def _cri_row_peak(self, cri: torch.Tensor, n_rows: int) -> torch.Tensor:
         flat = cri.reshape(n_rows, -1) if cri.shape[0] == n_rows else cri.reshape(-1, cri.shape[-1])
         if flat.shape[0] != n_rows:
