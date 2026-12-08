@@ -228,23 +228,31 @@ def _rewind_reach_spawn(env: ManagerBasedEnv, env_ids: torch.Tensor) -> None:
 def rewind_arm_on_cri_limit(
     env: ManagerBasedEnv, env_ids: torch.Tensor | None, enabled: bool | float = True
 ) -> None:
-    """Rewind to the stored spawn when CRI crosses the OVF threshold.
+    """Rewind to the stored spawn when CRI crosses a limit.
 
-    ``enabled`` is the curriculum toggle. After it becomes false the arm stays
-    and the OVF penalty is the only response. The threshold is
-    ``terminations.OVF``. Envs that reset on this step are left as the reset
-    wrote them. ``_ovf_rewind_count`` is logged as ``Metrics/reach/ovf_penalty``.
+    ``enabled`` is the curriculum toggle for the OVF threshold in
+    ``terminations.OVF``. Separately, a filter-on step whose realized joint
+    CRI is above the filter limit (the ``filtered_ovf`` excess) returns that
+    arm to the spawn even when the OVF toggle is off. The episode is not reset.
+    ``_ovf_rewind_count`` is logged as ``Metrics/reach/ovf_penalty``.
     """
-    if not enabled or not hasattr(env, "_reach_spawn_joint_pos"):
-        return
-    term = getattr(env, "termination_manager", None)
-    names = getattr(term, "active_terms", None)
-    if term is None or names is None or "OVF" not in names:
+    if not hasattr(env, "_reach_spawn_joint_pos"):
         return
     asset: Articulation = env.scene["robot"]
-    cri, _ = torch.max(asset.data.CRI, dim=1)
-    threshold = float(term.get_term_cfg("OVF").params["threshold"])
-    crossed = cri > threshold
+    n = env.num_envs
+    device = asset.device
+    crossed = torch.zeros(n, dtype=torch.bool, device=device)
+    threshold = float("nan")
+    if enabled:
+        term = getattr(env, "termination_manager", None)
+        names = getattr(term, "active_terms", None)
+        if term is not None and names is not None and "OVF" in names:
+            cri, _ = torch.max(asset.data.CRI, dim=1)
+            threshold = float(term.get_term_cfg("OVF").params["threshold"])
+            crossed = cri > threshold
+    filtered = getattr(env, "_filtered_cri_over_limit", None)
+    if isinstance(filtered, torch.Tensor) and filtered.shape[0] == n:
+        crossed = crossed | filtered.to(device=device, dtype=torch.bool)
     if env_ids is not None:
         selected = torch.zeros_like(crossed)
         selected[env_ids] = True
@@ -253,12 +261,13 @@ def rewind_arm_on_cri_limit(
     if reset_buf is not None:
         crossed = crossed & ~reset_buf
     if not hasattr(env, "_ovf_rewind_count"):
-        env._ovf_rewind_count = torch.zeros(env.num_envs, device=cri.device)
+        env._ovf_rewind_count = torch.zeros(n, device=device)
     if os.environ.get("SFD_OVF_REWIND_LOG") == "1" and bool(crossed.any()):
         ids = crossed.nonzero(as_tuple=False).flatten()
+        cri_now, _ = torch.max(asset.data.CRI, dim=1)
         joint_spd = torch.linalg.norm(asset.data.joint_vel[ids], dim=-1)
         cmd = getattr(asset.data, "_cri_filter_qd_cmd", None)
-        if isinstance(cmd, torch.Tensor) and cmd.shape[0] == cri.shape[0]:
+        if isinstance(cmd, torch.Tensor) and cmd.shape[0] == n:
             cmd_spd = torch.linalg.norm(cmd[ids].reshape(ids.shape[0], -1), dim=-1)
             cmd_min = float(cmd_spd.min())
             cmd_max = float(cmd_spd.max())
@@ -271,7 +280,7 @@ def rewind_arm_on_cri_limit(
             "[OVF-REWIND]"
             f" step={int(getattr(env, 'common_step_counter', -1))}"
             f" n={int(ids.numel())}"
-            f" cri={float(cri[ids].min()):.4f}..{float(cri[ids].max()):.4f}"
+            f" cri={float(cri_now[ids].min()):.4f}..{float(cri_now[ids].max()):.4f}"
             f" thr={threshold:.2f}"
             f" joint_spd={float(joint_spd.min()):.4f}..{float(joint_spd.max()):.4f}"
             f" cmd_spd={cmd_min:.4f}..{cmd_max:.4f}"

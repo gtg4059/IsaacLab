@@ -568,6 +568,230 @@ def _write_khu_time_compare(export_csv_dir: str) -> None:
     print(f"[INFO] Paired times: {out_path}", flush=True)
 
 
+def _write_hard_pass_counts(export_csv_dir: str, hist: torch.Tensor) -> None:
+    """Count filter calls by the pass that brought CRI under 0.96."""
+    counts = hist.detach().cpu().tolist()
+    failed = int(counts[0])
+    already = int(counts[1])
+    passes = [int(counts[i]) for i in range(2, 6)]
+    tried = failed + sum(passes)
+    path = os.path.join(export_csv_dir, "hard_pass_counts.csv")
+    with open(path, "w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["pass", "count", "share_of_tried"])
+        for i, count in enumerate(passes, start=1):
+            share = count / tried if tried else 0.0
+            writer.writerow([i, count, f"{share:.6f}"])
+        share = failed / tried if tried else 0.0
+        writer.writerow(["still_over", failed, f"{share:.6f}"])
+        writer.writerow(["already_under", already, ""])
+        writer.writerow(["tried", tried, "1.000000"])
+    print(
+        "[INFO] Hard-pass counts (env-steps that started over 0.96): "
+        f"1={passes[0]} 2={passes[1]} 3={passes[2]} 4={passes[3]} "
+        f"still_over={failed} tried={tried} already_under={already}",
+        flush=True,
+    )
+    print(f"[INFO] Hard-pass CSV: {os.path.abspath(path)}", flush=True)
+
+
+def _write_still_over_cri_flow(export_csv_dir: str, chunks: list[torch.Tensor]) -> None:
+    """CRI kept after each pass, only for calls still over after four passes."""
+    trace = torch.cat(chunks, 0).numpy()
+    finite = np.isfinite(trace)
+    depth = finite[:, 1:].sum(axis=1).astype(np.int64)
+    start = trace[:, 0]
+    last_col = np.where(finite, np.arange(5), -1).max(axis=1)
+    end = trace[np.arange(trace.shape[0]), np.clip(last_col, 0, 4)]
+    step = np.diff(trace, axis=1)
+    step_ok = finite[:, 1:] & finite[:, :-1]
+    rose = np.any(step_ok & (step > 1.0e-3), axis=1)
+    fell = np.any(step_ok & (step < -1.0e-3), axis=1)
+    pattern = np.full(trace.shape[0], "flat", dtype=object)
+    pattern[fell & ~rose] = "down"
+    pattern[rose & ~fell] = "up"
+    pattern[rose & fell] = "mixed"
+    n = int(trace.shape[0])
+    path = os.path.join(export_csv_dir, "still_over_cri_flow.csv")
+    with open(path, "w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["kind", "key", "count", "share"])
+        for name in ("flat", "down", "up", "mixed"):
+            count = int((pattern == name).sum())
+            writer.writerow(["pattern", name, count, f"{count / n if n else 0.0:.6f}"])
+        for d in range(5):
+            count = int((depth == d).sum())
+            writer.writerow(["depth", d, count, f"{count / n if n else 0.0:.6f}"])
+        edges = (0.96, 1.0, 1.05, 1.1, 1.2, 1.5, 2.0, 10.0)
+        for label, values in (("start", start), ("end", end)):
+            for lo, hi in zip(edges[:-1], edges[1:]):
+                count = int(((values > lo) & (values <= hi)).sum())
+                writer.writerow([f"{label}_bin", f"({lo:.2f},{hi:.2f}]", count, f"{count / n if n else 0.0:.6f}"])
+        drop = start - end
+        for name, mask in (
+            ("rose", drop < -1.0e-3),
+            ("flat", np.abs(drop) <= 1.0e-3),
+            ("drop_to_0.05", (drop > 1.0e-3) & (drop <= 0.05)),
+            ("drop_to_0.10", (drop > 0.05) & (drop <= 0.10)),
+            ("drop_to_0.20", (drop > 0.10) & (drop <= 0.20)),
+            ("drop_to_0.50", (drop > 0.20) & (drop <= 0.50)),
+            ("drop_over_0.50", drop > 0.50),
+        ):
+            count = int(mask.sum())
+            writer.writerow(["drop", name, count, f"{count / n if n else 0.0:.6f}"])
+        for d in range(1, 5):
+            rows = trace[depth == d]
+            if rows.size == 0:
+                continue
+            med = np.nanmedian(rows[:, : d + 1], axis=0)
+            writer.writerow(["median_path", d, " ".join(f"{v:.4f}" for v in med), ""])
+    print(
+        "[INFO] Still-over CRI flow: "
+        f"n={n} flat={int((pattern == 'flat').sum())} down={int((pattern == 'down').sum())} "
+        f"up={int((pattern == 'up').sum())} mixed={int((pattern == 'mixed').sum())} "
+        f"depth={'/'.join(str(int((depth == d).sum())) for d in range(5))} "
+        f"start_median={float(np.nanmedian(start)):.4f} end_median={float(np.nanmedian(end)):.4f} "
+        f"drop_median={float(np.nanmedian(start - end)):.4f}",
+        flush=True,
+    )
+    print(f"[INFO] Still-over CRI flow CSV: {os.path.abspath(path)}", flush=True)
+
+
+# Joint-speed scales for calls whose filter left CRI unchanged. Column 0 is full speed.
+_FLAT_SPEED_SCALES = tuple(i / 20 for i in range(20, -1, -1))
+
+
+def _write_flat_speed_linearity(
+    export_csv_dir: str,
+    chunks: list[torch.Tensor],
+    index_chunks: list[torch.Tensor] | None = None,
+) -> None:
+    """Save per-call CRI at each speed scale so a later draw can sample the curve."""
+    cri = torch.cat(chunks, 0).numpy().astype(np.float32, copy=False)
+    alphas = np.asarray(_FLAT_SPEED_SCALES, dtype=np.float32)
+    base = np.clip(cri[:, 0:1], 1.0e-6, None)
+    ratio = (cri / base).astype(np.float32, copy=False)
+    half = int(np.argmin(np.abs(alphas - 0.5)))
+    resid = np.abs(cri - cri[:, 0:1] * alphas)
+    max_resid = resid.max(axis=1)
+    gap = ratio[:, half] - 0.5
+    mono = np.all(np.diff(cri, axis=1) <= 1.0e-3, axis=1)
+    n = int(cri.shape[0])
+    sample_path = os.path.join(export_csv_dir, "flat_speed_ratio_samples.npz")
+    payload = {"alpha": alphas, "cri": cri, "ratio": ratio}
+    if index_chunks:
+        index = torch.cat(index_chunks, 0).numpy().astype(np.int32, copy=False)
+        payload["env_idx"] = index[:, 0]
+        payload["step"] = index[:, 1]
+    np.savez_compressed(sample_path, **payload)
+    path = os.path.join(export_csv_dir, "flat_speed_linearity.csv")
+    with open(path, "w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["kind", "key", "value"])
+        writer.writerow(["n", "flat_calls", n])
+        writer.writerow(["sample_file", "flat_speed_ratio_samples.npz", f"{n}x{int(alphas.size)}"])
+        for alpha, col in zip(alphas, range(alphas.size)):
+            writer.writerow(["median_cri", f"{float(alpha):.2f}", f"{float(np.median(cri[:, col])):.6f}"])
+            writer.writerow(["median_ratio", f"{float(alpha):.2f}", f"{float(np.median(ratio[:, col])):.6f}"])
+        writer.writerow(["median_gap_at_0.5", "ratio_minus_alpha", f"{float(np.median(gap)):.6f}"])
+        writer.writerow(["p10_ratio_at_0.5", "", f"{float(np.quantile(ratio[:, half], 0.10)):.6f}"])
+        writer.writerow(["p90_ratio_at_0.5", "", f"{float(np.quantile(ratio[:, half], 0.90)):.6f}"])
+        for tol in (0.02, 0.05, 0.10):
+            count = int((max_resid <= tol).sum())
+            writer.writerow(["within_proportional", f"{tol:.2f}", f"{count / n if n else 0.0:.6f}"])
+        writer.writerow(["monotone_nonincreasing", "share", f"{float(mono.mean()) if n else 0.0:.6f}"])
+        edges = (0.96, 1.0, 1.1, 1.2, 1.5, 10.0)
+        for lo, hi in zip(edges[:-1], edges[1:]):
+            mask = (cri[:, 0] > lo) & (cri[:, 0] <= hi)
+            if not np.any(mask):
+                continue
+            writer.writerow(
+                [
+                    "median_ratio_at_0.5_by_start",
+                    f"({lo:.2f},{hi:.2f}]",
+                    f"{float(np.median(ratio[mask, half])):.6f}",
+                ]
+            )
+    print(
+        "[INFO] Flat-call speed samples: "
+        f"n={n} scales={int(alphas.size)} "
+        f"median_ratio@0.75={float(np.median(ratio[:, int(np.argmin(np.abs(alphas - 0.75)))])):.3f} "
+        f"@0.50={float(np.median(ratio[:, half])):.3f} "
+        f"@0.25={float(np.median(ratio[:, int(np.argmin(np.abs(alphas - 0.25)))])):.3f} "
+        f"@0={float(np.median(ratio[:, -1])):.3f} "
+        f"gap@0.5={float(np.median(gap)):+.3f} "
+        f"within_0.05={float((max_resid <= 0.05).mean()) if n else 0.0:.3f} "
+        f"monotone={float(mono.mean()) if n else 0.0:.3f}",
+        flush=True,
+    )
+    print(f"[INFO] Flat speed samples: {os.path.abspath(sample_path)}", flush=True)
+    print(f"[INFO] Flat speed linearity CSV: {os.path.abspath(path)}", flush=True)
+
+
+def _write_filtered_over_limit(
+    export_csv_dir: str,
+    max_sent: torch.Tensor,
+    max_raw: torch.Tensor,
+    max_delta: torch.Tensor,
+    sent_over_steps: torch.Tensor | None,
+    filtered_over_steps: torch.Tensor,
+    filter_on_steps: int,
+    filter_off_steps: int,
+    limit: float = 0.96,
+) -> None:
+    """Sent-command CRI after the filter, against the 0.96 barrier."""
+    sent = max_sent.detach().cpu()
+    raw = max_raw.detach().cpu()
+    delta = max_delta.detach().cpu()
+    sent_steps = sent_over_steps.detach().cpu() if sent_over_steps is not None else torch.zeros_like(sent)
+    filt_steps = filtered_over_steps.detach().cpu()
+    n = int(sent.shape[0])
+    path = os.path.join(export_csv_dir, "filtered_over_0p96.csv")
+    with open(path, "w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(
+            [
+                "env_idx",
+                "max_sent_cri",
+                "max_raw_cri",
+                "max_filter_delta",
+                "steps_sent_over",
+                "steps_filtered_over",
+            ]
+        )
+        for i in range(n):
+            writer.writerow(
+                [
+                    i,
+                    f"{float(sent[i]):.6f}",
+                    f"{float(raw[i]):.6f}",
+                    f"{float(delta[i]):.6f}",
+                    int(sent_steps[i].item()),
+                    int(filt_steps[i].item()),
+                ]
+            )
+    n_filt = int((filt_steps > 0).sum().item())
+    n_sent = int((sent_steps > 0).sum().item())
+    n_raw_held = int(((raw > limit) & (sent <= limit)).sum().item())
+    print(
+        "[INFO] Filter CRI check: "
+        f"limit={limit:g} filter_on_steps={filter_on_steps} filter_off_steps={filter_off_steps} "
+        f"envs_filtered_and_over={n_filt}/{n} "
+        f"envs_sent_over={n_sent}/{n} "
+        f"envs_raw_over_sent_held={n_raw_held}/{n} "
+        f"max_sent={float(sent.max()):.4f} max_raw={float(raw.max()):.4f}",
+        flush=True,
+    )
+    if n_filt:
+        order = torch.argsort(filt_steps, descending=True)[:8]
+        bits = [
+            f"env {int(i)} sent={float(sent[i]):.4f} raw={float(raw[i]):.4f} steps={int(filt_steps[i])}"
+            for i in order.tolist()
+        ]
+        print("[INFO] Filtered-and-over examples: " + "; ".join(bits), flush=True)
+    print(f"[INFO] Filter CRI check CSV: {os.path.abspath(path)}", flush=True)
+
+
 def _run_one_shot_eval(
     *,
     env: RslRlVecEnvWrapper,
@@ -606,6 +830,17 @@ def _run_one_shot_eval(
     printed_targets = False
     total_episodes = 0
     total_reached_episodes = 0
+    raw_peak: torch.Tensor | None = None
+    sent_over_steps: torch.Tensor | None = None
+    filtered_over_steps: torch.Tensor | None = None
+    filter_delta_max: torch.Tensor | None = None
+    filter_on_steps = 0
+    filter_off_steps = 0
+    # Index: 0=-1 still over, 1=already under, 2..5 = pass 1..4.
+    hard_pass_hist: torch.Tensor | None = None
+    still_over_traces: list[torch.Tensor] = []
+    flat_scale_curves: list[torch.Tensor] = []
+    flat_scale_index: list[torch.Tensor] = []
 
     try:
         while simulation_app.is_running():
@@ -691,6 +926,71 @@ def _run_one_shot_eval(
                 min_pos_err[live] = torch.minimum(min_pos_err[live], pos_err[live])
                 min_ang_err[live] = torch.minimum(min_ang_err[live], ang_err[live])
                 max_cri[live] = torch.maximum(max_cri[live], cri[live])
+                robot_data = base_env.scene["robot"].data
+                raw = getattr(robot_data, "cri_filter_raw", None)
+                delta_cmd = getattr(robot_data, "cri_filter_delta", None)
+                if isinstance(raw, torch.Tensor) and isinstance(delta_cmd, torch.Tensor):
+                    raw_now = raw.reshape(raw.shape[0], -1).amax(dim=-1)
+                    if raw_peak is None:
+                        raw_peak = torch.zeros_like(max_cri)
+                        sent_over_steps = torch.zeros_like(max_cri)
+                        filtered_over_steps = torch.zeros_like(max_cri)
+                        filter_delta_max = torch.zeros_like(max_cri)
+                    raw_peak[live] = torch.maximum(raw_peak[live], raw_now[live])
+                    filter_delta_max[live] = torch.maximum(filter_delta_max[live], delta_cmd[live])
+                    sent_over = cri[live] > 0.96
+                    changed = delta_cmd[live] > 1.0e-4
+                    sent_over_steps[live] += sent_over.to(sent_over_steps.dtype)
+                    filtered_over_steps[live] += (sent_over & changed).to(filtered_over_steps.dtype)
+                    arm_term = base_env.action_manager.get_term("arm_action")
+                    if bool(getattr(arm_term.cfg, "filter_enabled", False)):
+                        filter_on_steps += 1
+                    else:
+                        filter_off_steps += 1
+                    passes = getattr(robot_data, "cri_filter_hard_passes", None)
+                    if isinstance(passes, torch.Tensor) and passes.numel() == raw_now.shape[0]:
+                        if hard_pass_hist is None:
+                            hard_pass_hist = torch.zeros(6, dtype=torch.long, device=passes.device)
+                        slot = (passes[live].to(torch.int64) + 1).clamp(0, 5)
+                        hard_pass_hist += torch.bincount(slot, minlength=6)
+                        trace = getattr(robot_data, "cri_filter_cri_trace", None)
+                        if isinstance(trace, torch.Tensor) and trace.ndim == 2 and trace.shape[0] == passes.shape[0]:
+                            failed = passes[live] == -1
+                            if bool(failed.any()):
+                                still_over_traces.append(trace[live][failed].detach().to("cpu"))
+                            live_trace = trace[live]
+                            finite = torch.isfinite(live_trace)
+                            hi = torch.where(finite, live_trace, live_trace.new_tensor(-1.0e9))
+                            lo = torch.where(finite, live_trace, live_trace.new_tensor(1.0e9))
+                            span = hi.amax(dim=1) - lo.amin(dim=1)
+                            flat_live = failed & finite[:, 0] & (span <= 1.0e-3)
+                            if (
+                                os.environ.get("SFD_CRI_STAGE_TIME") != "1"
+                                and bool(flat_live.any())
+                                and robot_data.cri_filter_q is not None
+                            ):
+                                full = torch.zeros(passes.shape[0], dtype=torch.bool, device=passes.device)
+                                full[live] = flat_live
+                                qd_rl = robot_data.cri_filter_qd_rl
+                                columns = []
+                                for scale in _FLAT_SPEED_SCALES:
+                                    peak = robot_data.command_cri_peak(qd_rl * scale)
+                                    if peak is None:
+                                        columns = []
+                                        break
+                                    columns.append(peak)
+                                if columns:
+                                    flat_scale_curves.append(torch.stack(columns, dim=1)[full].detach().to("cpu"))
+                                    chosen = live.nonzero(as_tuple=False).view(-1)[flat_live]
+                                    flat_scale_index.append(
+                                        torch.stack(
+                                            (
+                                                chosen.detach().to(device="cpu", dtype=torch.int32),
+                                                torch.full((chosen.shape[0],), play_step, dtype=torch.int32),
+                                            ),
+                                            dim=1,
+                                        )
+                                    )
                 last_pos_err[live] = pos_err[live]
                 last_ang_err[live] = ang_err[live]
                 last_lin_vel[live] = lin_vel[live]
@@ -815,6 +1115,23 @@ def _run_one_shot_eval(
                 sleep_time = dt - (time.time() - loop_start)
                 if sleep_time > 0:
                     time.sleep(sleep_time)
+        if hard_pass_hist is not None:
+            _write_hard_pass_counts(export_csv_dir, hard_pass_hist)
+        if still_over_traces:
+            _write_still_over_cri_flow(export_csv_dir, still_over_traces)
+        if flat_scale_curves:
+            _write_flat_speed_linearity(export_csv_dir, flat_scale_curves, flat_scale_index)
+        if filtered_over_steps is not None and raw_peak is not None and filter_delta_max is not None:
+            _write_filtered_over_limit(
+                export_csv_dir,
+                max_cri,
+                raw_peak,
+                filter_delta_max,
+                sent_over_steps,
+                filtered_over_steps,
+                filter_on_steps,
+                filter_off_steps,
+            )
     finally:
         if csv_files is not None:
             for handle in csv_files.values():

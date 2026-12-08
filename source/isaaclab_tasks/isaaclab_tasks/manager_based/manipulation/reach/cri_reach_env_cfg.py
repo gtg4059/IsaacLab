@@ -231,6 +231,7 @@ class CRIEventCfg:
         },
     )
     # Max CRI above terminations.OVF (1.99) puts the arm back at the spawn.
+    # With the CRI-F filter on, a realized CRI above 0.96 does the same.
     # The episode keeps running.
     rewind_on_cri = EventTerm(
         func=mdp.rewind_arm_on_cri_limit,

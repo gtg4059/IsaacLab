@@ -11,7 +11,7 @@ the sent command at 0.96, the pose-tracking penalties go to 0, and the
 alive-time penalty doubles from −2 to −4. The OVF term still reads the
 unfiltered command, so a raw peak above 1.2 keeps paying. Realized joint-state
 CRI above the filter limit is logged as ``Episode_CRI_Filter/filtered_ovf``
-and is not a reward.
+and returns the arm to the stored spawn. It is not a reward.
 
 The arm action calls ``run_cri_filter`` so the CRI observation stays
 :func:`mdp.cri_filter_pre`. ``filter_enabled`` is False until the curriculum
@@ -217,8 +217,15 @@ def apply_cri_f(cfg, *, joint_names: list[str], ee_body: str, arm_links: list[st
 
 
 def apply_cri_f_play(cfg) -> None:
-    """Play: filter from the first step, and a CRI crossing does not rewind."""
+    """Play: filter from the first step. The 1.99 OVF rewind stays off.
+
+    A realized joint CRI above 0.96 still returns the arm to the spawn.
+    """
     cfg.actions.arm_action.filter_enabled = True
+    # The train schedule writes 0 until iteration 12000. Leave it out of play
+    # so the filter stays on from the first reset.
+    if cfg.curriculum is not None and hasattr(cfg.curriculum, "cri_filter_enabled"):
+        cfg.curriculum.cri_filter_enabled = None
     if hasattr(cfg.events, "rewind_on_cri"):
         cfg.events.rewind_on_cri.params["enabled"] = False
     # A timeout does not restore the attempt's spawn.

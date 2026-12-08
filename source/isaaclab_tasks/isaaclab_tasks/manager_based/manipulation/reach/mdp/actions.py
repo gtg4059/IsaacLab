@@ -48,6 +48,20 @@ class JointVelocitySplineOffsetActionCfg(JointVelocityActionCfg):
     class_type: type[ActionTerm] = JointVelocitySplineOffsetAction
 
 
+def _mark_filtered_cri_over(env, over: torch.Tensor) -> None:
+    """Remember envs whose realized CRI crossed the filter limit this step.
+
+    ``rewind_arm_on_cri_limit`` reads the flag after the physics step and
+    returns those arms to the stored spawn.
+    """
+    flag = getattr(env, "_filtered_cri_over_limit", None)
+    mark = over.detach().to(dtype=torch.bool)
+    if not isinstance(flag, torch.Tensor) or flag.shape != mark.shape or flag.dtype != torch.bool:
+        env._filtered_cri_over_limit = mark.clone()
+    else:
+        env._filtered_cri_over_limit.copy_(mark)
+
+
 def _filtered_ovf_mean(excess_sum: torch.Tensor, count: torch.Tensor) -> torch.Tensor:
     """Mean per-step excess on envs where the filter actually ran."""
     active = count > 0
@@ -114,10 +128,16 @@ class JointVelocityCriFilterAction(JointVelocityAction):
         self._ep_delta_max = torch.maximum(self._ep_delta_max, delta)
         if enabled:
             # Realized state, after the filtered command. Not a reward.
+            # The same crossing sends the arm back to the spawn.
             peak = self._asset.data.realized_motion_cri_peak()
             excess = (peak - float(self.cfg.cri_limit)).clamp(min=0.0)
             self._ep_filtered_ovf_sum += excess.to(dtype=self._ep_filtered_ovf_sum.dtype)
             self._ep_filtered_count += 1.0
+            _mark_filtered_cri_over(self._env, excess > 0)
+        else:
+            _mark_filtered_cri_over(
+                self._env, torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+            )
 
     def apply_actions(self):
         self._asset.set_joint_velocity_target(self._qd_cmd, joint_ids=self._joint_ids)
@@ -256,6 +276,11 @@ class JointPositionCriFilterAction(RelativeJointPositionAction):
             excess = (peak - float(self.cfg.cri_limit)).clamp(min=0.0)
             self._ep_filtered_ovf_sum += excess.to(dtype=self._ep_filtered_ovf_sum.dtype)
             self._ep_filtered_count += 1.0
+            _mark_filtered_cri_over(self._env, excess > 0)
+        else:
+            _mark_filtered_cri_over(
+                self._env, torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+            )
 
     def apply_actions(self):
         self._asset.set_joint_position_target(self._q_cmd, joint_ids=self._joint_ids)

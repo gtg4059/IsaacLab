@@ -114,6 +114,12 @@ class ArticulationData:
         self._cri_filter_raw: torch.Tensor | None = None
         self._cri_filter_qd_cmd: torch.Tensor | None = None
         self._cri_filter_qd_rl: torch.Tensor | None = None
+        # Joint position the last filter call actually forwarded.
+        self._cri_filter_q: torch.Tensor | None = None
+        # 0 already under the limit, 1..4 the pass that crossed under, -1 still over.
+        self._cri_filter_hard_passes: torch.Tensor | None = None
+        # {env, 5}. Column 0 is CRI entering the loop. Column k is held CRI after pass k.
+        self._cri_filter_cri_trace: torch.Tensor | None = None
         # h(x) = 0 at this CRI. The sent command is the library projection.
         self._cri_filter_limit: float = 0.96
         self._cri_filter_cbf_alpha: float = 0.02
@@ -1876,6 +1882,22 @@ class ArticulationData:
         cri_pre = result["cri_pre"]
         if isinstance(cri_pre, torch.Tensor) and cri_pre.numel() > 0:
             self._store_cri_raw(cri_pre)
+        passes = result.get("hard_passes") if isinstance(result, dict) else None
+        if isinstance(passes, torch.Tensor) and passes.numel() > 0:
+            passes = passes.detach().to(device=qd_rl.device, dtype=torch.int32).reshape(-1)
+            if self._cri_filter_hard_passes is None or self._cri_filter_hard_passes.shape != passes.shape:
+                self._cri_filter_hard_passes = passes.clone()
+            else:
+                self._cri_filter_hard_passes.copy_(passes)
+        trace = result.get("cri_trace") if isinstance(result, dict) else None
+        if isinstance(trace, torch.Tensor) and trace.numel() > 0:
+            trace = trace.detach().to(device=qd_rl.device, dtype=torch.float32)
+            if trace.dim() == 1:
+                trace = trace.unsqueeze(0)
+            if self._cri_filter_cri_trace is None or self._cri_filter_cri_trace.shape != trace.shape:
+                self._cri_filter_cri_trace = trace.clone()
+            else:
+                self._cri_filter_cri_trace.copy_(trace)
         if cri_pre is None:
             logger.warning("run_cri_filter returned empty cri_pre; passthrough qd_RL")
             if (
@@ -1941,6 +1963,10 @@ class ArticulationData:
                 self._cri_filter_cri_out.copy_(cri_out)
         self._cri_filter_qd_cmd.copy_(qd_cmd.to(dtype=self._cri_filter_qd_cmd.dtype))
         self._cri_filter_qd_rl.copy_(qd_rl)
+        if self._cri_filter_q is None or self._cri_filter_q.shape != q_in.shape:
+            self._cri_filter_q = q_in.detach().clone()
+        else:
+            self._cri_filter_q.copy_(q_in)
         self._store_cri_output_buffers(judged)
         self._CRI.timestamp = self._sim_timestamp
         self._clear_cri_dirty()
@@ -1969,6 +1995,26 @@ class ArticulationData:
         if self._cri_f_control_steps <= 0:
             return 0.0
         return self._cri_f_runtime_solves / self._cri_f_control_steps
+
+    @property
+    def cri_filter_hard_passes(self) -> torch.Tensor | None:
+        """Per env from the last ``run_cri_filter``.
+
+        0 means that command was already at or under the limit. 1..4 is the
+        pass that brought the re-forward CRI under the limit. -1 is still over
+        after four passes.
+        """
+        return self._cri_filter_hard_passes
+
+    @property
+    def cri_filter_cri_trace(self) -> torch.Tensor | None:
+        """Held CRI across the four filter passes. Shape is (num_instances, 5).
+
+        Column 0 is the CRI of the command that entered the loop. Column k is
+        the CRI of the command kept after pass k. A NaN column means that pass
+        did not run.
+        """
+        return self._cri_filter_cri_trace
 
     @property
     def cri_filter_delta(self) -> torch.Tensor:
@@ -2084,6 +2130,21 @@ class ArticulationData:
                 self._root_physx_view.count, int(self._root_physx_view.shared_metatype.dof_count), device=self.device
             )
         return self._cri_filter_qd_rl
+
+    @property
+    def cri_filter_q(self) -> torch.Tensor | None:
+        """Joint position forwarded by the last ``run_cri_filter``."""
+        return self._cri_filter_q
+
+    def command_cri_peak(self, qd: torch.Tensor) -> torch.Tensor | None:
+        """Max CRI of a joint-velocity command at the last filtered pose."""
+        q_in = self._cri_filter_q
+        if q_in is None:
+            return None
+        cri = self._forward_command_cri(q_in, qd)
+        if cri is None:
+            return None
+        return self._cri_row_peak(cri, int(q_in.shape[0]))
 
     def _store_cri_raw(self, cri_pre: torch.Tensor) -> None:
         """Keep the policy-command CRI from before the filter changes the command."""

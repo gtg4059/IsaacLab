@@ -946,9 +946,10 @@ class clean_attempt_time_bonus(ManagerTermBase):
 
     The reward manager multiplies by ``weight * dt``. Matching ``is_alive``'s
     weight with the opposite sign cancels those rewound seconds. Rewind is
-    predicted before the interval event runs, and only when ``rewind_on_cri``
-    is active. A CRI crossing that only pays the OVF penalty does not enter
-    the bank.
+    predicted before the interval event runs. The OVF threshold counts only
+    while ``rewind_on_cri`` is active. A realized CRI above the filter limit
+    counts whenever ``filtered_ovf`` does. A CRI crossing that only pays the
+    OVF penalty does not enter the bank.
     """
 
     def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRLEnv):
@@ -1003,35 +1004,35 @@ def _reach_success_this_step(env: ManagerBasedRLEnv) -> torch.Tensor:
 
 
 def _rewind_this_step(env: ManagerBasedRLEnv) -> torch.Tensor:
-    """True where ``rewind_arm_on_cri_limit`` will rewind after this reward.
+    """True where the arm will return to the spawn after this reward.
 
-    False when the ``rewind_on_cri`` interval event is not active, so a CRI
-    crossing that only pays the OVF penalty does not refund the attempt clock.
+    The OVF threshold applies only while ``rewind_on_cri`` is enabled. A
+    filter-on step whose realized CRI is above 0.96 rewinds even when that
+    toggle is off, matching ``filtered_ovf``.
     """
     n = env.num_envs
     device = env.scene["robot"].device
+    crossed = torch.zeros(n, dtype=torch.bool, device=device)
     event_mgr = getattr(env, "event_manager", None)
     interval_terms = []
     if event_mgr is not None:
         interval_terms = getattr(event_mgr, "active_terms", {}).get("interval", [])
-    if "rewind_on_cri" not in interval_terms:
-        return torch.zeros(n, dtype=torch.bool, device=device)
-    try:
-        enabled = event_mgr.get_term_cfg("rewind_on_cri").params.get("enabled", True)
-    except (ValueError, KeyError, AttributeError):
-        enabled = False
-    if not enabled:
-        return torch.zeros(n, dtype=torch.bool, device=device)
-    if not hasattr(env, "_reach_spawn_joint_pos"):
-        return torch.zeros(n, dtype=torch.bool, device=device)
-    term = getattr(env, "termination_manager", None)
-    names = getattr(term, "active_terms", None)
-    if term is None or names is None or "OVF" not in names:
-        return torch.zeros(n, dtype=torch.bool, device=device)
-    asset: Articulation = env.scene["robot"]
-    cri, _ = torch.max(asset.data.CRI, dim=1)
-    threshold = float(term.get_term_cfg("OVF").params["threshold"])
-    crossed = cri > threshold
+    if "rewind_on_cri" in interval_terms and hasattr(env, "_reach_spawn_joint_pos"):
+        try:
+            enabled = event_mgr.get_term_cfg("rewind_on_cri").params.get("enabled", True)
+        except (ValueError, KeyError, AttributeError):
+            enabled = False
+        if enabled:
+            term = getattr(env, "termination_manager", None)
+            names = getattr(term, "active_terms", None)
+            if term is not None and names is not None and "OVF" in names:
+                asset: Articulation = env.scene["robot"]
+                cri, _ = torch.max(asset.data.CRI, dim=1)
+                threshold = float(term.get_term_cfg("OVF").params["threshold"])
+                crossed = cri > threshold
+        filtered = getattr(env, "_filtered_cri_over_limit", None)
+        if isinstance(filtered, torch.Tensor) and filtered.shape[0] == n:
+            crossed = crossed | filtered.to(device=device, dtype=torch.bool)
     reset_buf = getattr(env, "reset_buf", None)
     if reset_buf is not None:
         crossed = crossed & ~reset_buf
