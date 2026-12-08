@@ -368,11 +368,15 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     trace_episodes = cri_trace if cri_trace > 0 else traj_videos
     record_frames = traj_videos > 0 and cri_trace == 0
     rewind_seek = os.environ.get("SFD_PLAY_REWIND_SEEK") == "1"
+    filtered_ovf = os.environ.get("SFD_PLAY_FILTERED_OVF") == "1"
     hit_check = os.environ.get("SFD_CRI_HIT_CHECK") == "1"
     play_filter = os.environ.get("SFD_PLAY_FILTER") == "1"
     if play_filter and hasattr(getattr(env_cfg, "actions", None), "arm_action"):
         env_cfg.actions.arm_action.filter_enabled = True
-    if rewind_seek or ((color_over or traj_videos) and env_cfg.scene.num_envs == 1):
+    if filtered_ovf:
+        env_cfg.viewer.eye = (2.8, 2.8, 2.0)
+        env_cfg.viewer.lookat = (0.0, 0.0, 0.2)
+    elif rewind_seek or ((color_over or traj_videos) and env_cfg.scene.num_envs == 1):
         env_cfg.viewer.env_index = 0
         env_cfg.viewer.eye = (1.8, -1.8, 1.3)
         env_cfg.viewer.lookat = (0.0, 0.0, 0.6)
@@ -901,7 +905,238 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         env.close()
         return
 
-    if rewind_seek:
+    def _record_filtered_ovf_clips() -> None:
+        """Film several envs whose realized joint CRI exceeds 0.96."""
+        import imageio.v2 as imageio
+        import numpy as np
+        from PIL import Image, ImageDraw, ImageFont
+
+        from isaaclab_tasks.manager_based.manipulation.reach.mdp.observations import (
+            sync_simpnet_obstacle_visuals,
+        )
+
+        nonlocal obs
+        base = env.unwrapped
+        robot = base.scene["robot"]
+        command = base.command_manager.get_term("ee_pose")
+        n_env = base.num_envs
+        device = robot.device
+
+        def _render_saved_clips(clips: list[dict], fps: int) -> None:
+            """Replay stored poses on this scene. The scene must be a single env."""
+            font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 42)
+            camera = getattr(base, "viewport_camera_controller", None)
+            if camera is not None:
+                camera.update_view_location(eye=(2.8, 2.8, 2.0), lookat=(0.0, 0.0, 0.2))
+
+            def _show_recorded_env(_event):
+                if not getattr(command, "robot", None) or not command.robot.is_initialized:
+                    return
+                if hasattr(command, "goal_pose_visualizer"):
+                    command.goal_pose_visualizer.visualize(
+                        command.pose_command_w[:1, :3], command.pose_command_w[:1, 3:]
+                    )
+                if hasattr(command, "current_pose_visualizer"):
+                    body_pose_w = command.robot.data.body_state_w[:1, command.body_idx]
+                    command.current_pose_visualizer.visualize(body_pose_w[:, :3], body_pose_w[:, 3:7])
+
+            command._debug_vis_callback = _show_recorded_env
+            os.makedirs(traj_dir, exist_ok=True)
+
+            def _shot_ready(shot_arr: np.ndarray | None) -> bool:
+                # Wait until the ground grid is actually drawn. A flat dark plane
+                # and the first black frames both fail this.
+                if shot_arr is None or shot_arr.size == 0 or shot_arr.ndim != 3:
+                    return False
+                floor = shot_arr[500:700, 50:450].mean(axis=2)
+                return float(shot_arr.mean()) > 40.0 and float(floor.std()) > 8.0
+
+            from pxr import Gf
+
+            tint = base.sim.stage.GetAttributeAtPath(
+                "/World/defaultGroundPlane/Looks/theGrid/Shader.inputs:diffuse_tint"
+            )
+            if tint.IsValid():
+                tint.Set(Gf.Vec3f(0.42, 0.42, 0.42))
+            with torch.inference_mode():
+                shot_arr = None
+                for _ in range(60):
+                    base.sim.render()
+                    shot = base.render(recompute=True)
+                    shot_arr = None if shot is None else np.array(shot, copy=True)
+                    if _shot_ready(shot_arr):
+                        break
+                ground_ready = _shot_ready(shot_arr)
+                floor_std = (
+                    float(shot_arr[500:700, 50:450].mean(axis=2).std())
+                    if shot_arr is not None and shot_arr.ndim == 3
+                    else float("nan")
+                )
+                print(
+                    f"[FILTERED-OVF] warmup mean="
+                    f"{float(shot_arr.mean()) if shot_arr is not None else float('nan'):.1f}"
+                    f" floor_std={floor_std:.1f} ground={ground_ready}",
+                    flush=True,
+                )
+                for clip in clips:
+                    frames = []
+                    q_seq = clip["q"]
+                    cmd_seq = clip["cmd"]
+                    cri_seq = clip["cri_trace"]
+                    start = int(clip["start"])
+                    for local in range(q_seq.shape[0]):
+                        q = q_seq[local].to(device=device, dtype=robot.data.joint_pos.dtype).unsqueeze(0)
+                        qd = torch.zeros_like(q)
+                        robot.write_joint_state_to_sim(q, qd)
+                        robot.set_joint_position_target(q)
+                        robot.set_joint_velocity_target(qd)
+                        command.pose_command_b[0] = cmd_seq[local].to(
+                            device=device, dtype=command.pose_command_b.dtype
+                        )
+                        command._update_command()
+                        cached_xy = getattr(base, "_simpnet_obstacle_xy", None)
+                        if cached_xy is not None and cached_xy.shape[0] == n_env:
+                            cached_xy[0] = float("nan")
+                        sync_simpnet_obstacle_visuals(base, "ee_pose", robot)
+                        base.sim.forward()
+                        robot.update(dt)
+                        base.sim.render()
+                        shot = base.render(recompute=True)
+                        shot_arr = None if shot is None else np.array(shot, copy=True)
+                        if shot_arr is None or float(shot_arr.mean()) < 1.0:
+                            continue
+                        image = Image.fromarray(shot_arr)
+                        draw = ImageDraw.Draw(image)
+                        text = f"step {start + local}\nCRI {float(cri_seq[local]):.3f}"
+                        x, y = 28, 22
+                        for dx, dy in ((-2, 0), (2, 0), (0, -2), (0, 2)):
+                            draw.text((x + dx, y + dy), text, font=font, fill=(0, 0, 0))
+                        draw.text((x, y), text, font=font, fill=(255, 255, 255))
+                        frames.append(np.asarray(image))
+                    if not frames:
+                        print(f"[FILTERED-OVF] clip {clip['rank']} had no frames", flush=True)
+                        continue
+                    path = os.path.join(
+                        traj_dir,
+                        f"filtered_ovf_{clip['rank']}_env{clip['env']}_step{clip['step']}.mp4",
+                    )
+                    imageio.mimsave(path, frames, fps=fps, codec="libx264", quality=8)
+                    print(
+                        f"[FILTERED-OVF] video={path} frames={len(frames)} cri={clip['cri']:.4f}",
+                        flush=True,
+                    )
+
+        replay_path = os.environ.get("SFD_PLAY_OVF_REPLAY", "").strip()
+        if replay_path:
+            payload = torch.load(replay_path, map_location="cpu", weights_only=False)
+            print(f"[FILTERED-OVF] replay {replay_path} envs={n_env}", flush=True)
+            _render_saved_clips(payload["clips"], max(1, int(round(1.0 / float(payload["dt"])))))
+            return
+
+        want = max(1, int(os.environ.get("SFD_PLAY_REWIND_COUNT", "4")))
+        max_steps = int(os.environ.get("SFD_PLAY_REWIND_STEPS", "480"))
+        after = int(os.environ.get("SFD_PLAY_REWIND_AFTER", "30"))
+        history: list[dict] = []
+        hits: list[dict] = []
+        seen: set[int] = set()
+        tail = None
+        new_policy = version.parse(installed_version) >= version.parse("4.0.0")
+        print(f"[FILTERED-OVF] envs={n_env} want={want} max_steps={max_steps}", flush=True)
+        for step in range(1, max_steps + 1):
+            # Pose before this command. A rewind inside the step puts the arm
+            # back at the spawn, so the clip has to keep this earlier pose.
+            history.append(
+                {
+                    "q": robot.data.joint_pos.detach().cpu(),
+                    "cmd": command.pose_command_b.detach().cpu(),
+                    "ep": base.episode_length_buf.detach().cpu(),
+                    "cri": torch.zeros(n_env),
+                }
+            )
+            with torch.inference_mode():
+                actions = policy(obs)
+                obs, _, dones, _ = env.step(actions)
+                if new_policy:
+                    policy.reset(dones)
+                else:
+                    policy_nn.reset(dones)
+            realized = getattr(base, "_filtered_cri_realized_peak", None)
+            flag = getattr(base, "_filtered_cri_over_limit", None)
+            moved = history[-1]["ep"] >= 8
+            peak = None
+            fresh = torch.zeros(n_env, dtype=torch.bool, device="cpu")
+            if (
+                isinstance(flag, torch.Tensor)
+                and isinstance(realized, torch.Tensor)
+                and flag.shape[0] == n_env
+                and realized.reshape(-1).shape[0] == n_env
+            ):
+                peak = realized.detach().reshape(-1).cpu()
+                history[-1]["cri"] = peak.clone()
+                fresh = flag.detach().reshape(-1).cpu().to(dtype=torch.bool) & moved & (peak > 0.96)
+            for index in fresh.nonzero(as_tuple=False).flatten().tolist():
+                if index in seen or len(hits) >= want:
+                    continue
+                seen.add(index)
+                hits.append(
+                    {
+                        "step": step,
+                        "env": int(index),
+                        "cri": float(peak[index]),
+                    }
+                )
+                print(
+                    f"[FILTERED-OVF] hit {len(hits)}/{want} step={step} env={index}"
+                    f" cri={float(peak[index]):.4f}",
+                    flush=True,
+                )
+            if len(hits) >= want and tail is None:
+                tail = after
+            elif tail is not None:
+                tail -= 1
+                if tail <= 0:
+                    break
+            if step % 50 == 0 and len(hits) < want:
+                n_flag = int(fresh.sum()) if isinstance(fresh, torch.Tensor) else 0
+                print(
+                    f"[FILTERED-OVF] step={step} hits={len(hits)} fresh={n_flag}"
+                    f" max_cri={float(peak.max()) if isinstance(peak, torch.Tensor) else float('nan'):.3f}",
+                    flush=True,
+                )
+        if not hits:
+            print("[FILTERED-OVF] no realized-CRI overflow in the search window", flush=True)
+            return
+        os.makedirs(traj_dir, exist_ok=True)
+        clips = []
+        for rank, hit in enumerate(hits, start=1):
+            env_index = hit["env"]
+            ep_len = int(history[hit["step"] - 1]["ep"][env_index])
+            start = max(0, hit["step"] - max(ep_len, 1))
+            end = min(len(history), hit["step"] + after)
+            clip = history[start:end]
+            clips.append(
+                {
+                    "rank": rank,
+                    "env": env_index,
+                    "step": hit["step"],
+                    "cri": hit["cri"],
+                    "start": start,
+                    "q": torch.stack([row["q"][env_index] for row in clip]),
+                    "cmd": torch.stack([row["cmd"][env_index] for row in clip]),
+                    "cri_trace": torch.tensor([float(row["cri"][env_index]) for row in clip]),
+                }
+            )
+        save_path = os.path.join(traj_dir, "filtered_ovf_clips.pt")
+        torch.save({"dt": float(dt), "clips": clips}, save_path)
+        print(f"[FILTERED-OVF] saved {save_path} clips={len(clips)}", flush=True)
+        if n_env == 1:
+            _render_saved_clips(clips, max(1, int(round(1.0 / dt))))
+
+    if rewind_seek and os.environ.get("SFD_PLAY_FILTERED_OVF") == "1":
+        _record_filtered_ovf_clips()
+        env.close()
+        return
+    elif rewind_seek:
         _record_first_rewind()
         env.close()
         return

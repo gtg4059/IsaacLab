@@ -48,11 +48,14 @@ class JointVelocitySplineOffsetActionCfg(JointVelocityActionCfg):
     class_type: type[ActionTerm] = JointVelocitySplineOffsetAction
 
 
-def _mark_filtered_cri_over(env, over: torch.Tensor) -> None:
-    """Remember envs whose realized CRI crossed the filter limit this step.
+def _mark_filtered_cri_over(env, over: torch.Tensor, peak: torch.Tensor) -> None:
+    """Remember envs whose realized joint CRI crossed the filter limit.
 
-    ``rewind_arm_on_cri_limit`` reads the flag after the physics step and
-    returns those arms to the stored spawn.
+    The sent command is already the QP plus the 0.86 speed scale under 0.96.
+    This flag is the realized motion, not another speed check inside the DLL.
+    ``rewind_arm_on_cri_limit`` reads it after the physics step and returns
+    those arms to the stored spawn. ``peak`` is that realized CRI, kept so a
+    later rewind cannot hide it.
     """
     flag = getattr(env, "_filtered_cri_over_limit", None)
     mark = over.detach().to(dtype=torch.bool)
@@ -60,6 +63,12 @@ def _mark_filtered_cri_over(env, over: torch.Tensor) -> None:
         env._filtered_cri_over_limit = mark.clone()
     else:
         env._filtered_cri_over_limit.copy_(mark)
+    height = peak.detach().to(dtype=torch.float32).reshape(-1)
+    stored = getattr(env, "_filtered_cri_realized_peak", None)
+    if not isinstance(stored, torch.Tensor) or stored.shape != height.shape:
+        env._filtered_cri_realized_peak = height.clone()
+    else:
+        env._filtered_cri_realized_peak.copy_(height)
 
 
 def _filtered_ovf_mean(excess_sum: torch.Tensor, count: torch.Tensor) -> torch.Tensor:
@@ -127,16 +136,18 @@ class JointVelocityCriFilterAction(JointVelocityAction):
         self._ep_delta_sum += delta
         self._ep_delta_max = torch.maximum(self._ep_delta_max, delta)
         if enabled:
-            # Realized state, after the filtered command. Not a reward.
-            # The same crossing sends the arm back to the spawn.
+            # Realized joint state after the filtered command. Not a reward.
+            # The DLL already scaled speed by 0.86 to sit under 0.96.
             peak = self._asset.data.realized_motion_cri_peak()
             excess = (peak - float(self.cfg.cri_limit)).clamp(min=0.0)
             self._ep_filtered_ovf_sum += excess.to(dtype=self._ep_filtered_ovf_sum.dtype)
             self._ep_filtered_count += 1.0
-            _mark_filtered_cri_over(self._env, excess > 0)
+            _mark_filtered_cri_over(self._env, excess > 0, peak)
         else:
             _mark_filtered_cri_over(
-                self._env, torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+                self._env,
+                torch.zeros(self.num_envs, dtype=torch.bool, device=self.device),
+                torch.zeros(self.num_envs, device=self.device),
             )
 
     def apply_actions(self):
@@ -169,7 +180,8 @@ class JointVelocityCriFilterAction(JointVelocityAction):
                 float(self._asset.data.cri_filter_solves_per_step), device=self.device, dtype=torch.float32
             ),
             # Mean excess of the realized joint-state CRI over cri_limit while
-            # the filter is on. Pre-filter overflow stays in ovf_rewind_bonus.
+            # the filter is on. The sent command is the QP plus the 0.86 scale.
+            # Pre-filter overflow stays in ovf_rewind_bonus.
             "Episode_CRI_Filter/filtered_ovf": _filtered_ovf_mean(
                 self._ep_filtered_ovf_sum[env_ids], self._ep_filtered_count[env_ids]
             ),
@@ -272,14 +284,17 @@ class JointPositionCriFilterAction(RelativeJointPositionAction):
         self._ep_delta_sum += delta
         self._ep_delta_max = torch.maximum(self._ep_delta_max, delta)
         if enabled:
+            # Realized joint state. The DLL speed scale is not checked again.
             peak = self._asset.data.realized_motion_cri_peak()
             excess = (peak - float(self.cfg.cri_limit)).clamp(min=0.0)
             self._ep_filtered_ovf_sum += excess.to(dtype=self._ep_filtered_ovf_sum.dtype)
             self._ep_filtered_count += 1.0
-            _mark_filtered_cri_over(self._env, excess > 0)
+            _mark_filtered_cri_over(self._env, excess > 0, peak)
         else:
             _mark_filtered_cri_over(
-                self._env, torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+                self._env,
+                torch.zeros(self.num_envs, dtype=torch.bool, device=self.device),
+                torch.zeros(self.num_envs, device=self.device),
             )
 
     def apply_actions(self):
