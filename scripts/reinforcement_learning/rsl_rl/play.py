@@ -1147,6 +1147,72 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         env.close()
         return
 
+    # Headless rewind tally. One step is one env. An episode counts when it ends.
+    rewind_stats = os.environ.get("SFD_PLAY_REWIND_STATS") == "1"
+    rewind_events = 0
+    rewind_env_steps = 0
+    rewind_ep_done = 0
+    rewind_ep_hit = 0
+    rewind_ep_sum = 0.0
+    rewind_ep_count = None
+    rewind_limit = int(os.environ.get("SFD_PLAY_REWIND_STEPS", "0") or "0")
+
+    # Command versus the joint state at the end of the control interval, before rewind.
+    track_stats = os.environ.get("SFD_PLAY_TRACK_STATS") == "1"
+    track = None
+    if track_stats:
+        arm = env.unwrapped.action_manager.get_term("arm_action")
+        robot = env.unwrapped.scene["robot"]
+        decimation = int(env.unwrapped.cfg.decimation)
+        control_dt = float(env.unwrapped.step_dt)
+        joint_ids = arm._joint_ids
+        joint_names = list(arm._joint_names)
+        track = {
+            "q0": None,
+            "vel_abs": torch.zeros(len(joint_names), device=env.unwrapped.device),
+            "pos_abs": torch.zeros(len(joint_names), device=env.unwrapped.device),
+            "cmd_abs": torch.zeros(len(joint_names), device=env.unwrapped.device),
+            "n": 0,
+            "vel_within": 0,
+            "samples": 0,
+        }
+        for act_name, actuator in robot.actuators.items():
+            limits = actuator.effort_limit_sim
+            limit_row = limits[0].detach().cpu().tolist() if isinstance(limits, torch.Tensor) else limits
+            speeds = actuator.velocity_limit_sim
+            speed_row = speeds[0].detach().cpu().tolist() if isinstance(speeds, torch.Tensor) else speeds
+            print(
+                f"[TRACK] actuator {act_name} joints={list(actuator.joint_names)} "
+                f"effort={limit_row} speed={speed_row}",
+                flush=True,
+            )
+        orig_update = env.unwrapped.scene.update
+        orig_apply = arm.apply_actions
+
+        def _track_apply():
+            if env.unwrapped._sim_step_counter % decimation == 1:
+                track["q0"] = robot.data.joint_pos[:, joint_ids].detach().clone()
+            orig_apply()
+
+        def _track_update(dt):
+            orig_update(dt)
+            if env.unwrapped._sim_step_counter % decimation != 0 or track["q0"] is None:
+                return
+            q1 = robot.data.joint_pos[:, joint_ids]
+            qd1 = robot.data.joint_vel[:, joint_ids]
+            cmd = arm._qd_cmd
+            vel_err = (qd1 - cmd).abs()
+            pos_err = (q1 - (track["q0"] + cmd * control_dt)).abs()
+            track["vel_abs"] += vel_err.sum(dim=0)
+            track["pos_abs"] += pos_err.sum(dim=0)
+            track["cmd_abs"] += cmd.abs().sum(dim=0)
+            track["vel_within"] += int((vel_err < 0.05).sum().item())
+            track["samples"] += int(vel_err.numel())
+            track["n"] += int(q1.shape[0])
+
+        arm.apply_actions = _track_apply
+        env.unwrapped.scene.update = _track_update
+
     # simulate environment
     while simulation_app.is_running():
         start_time = time.time()
@@ -1170,6 +1236,26 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
             actions = policy(obs)
             # env stepping
             obs, _, dones, _ = env.step(actions)
+            if rewind_stats:
+                flag = getattr(base, "_filtered_cri_over_limit", None)
+                if isinstance(flag, torch.Tensor):
+                    if rewind_ep_count is None or rewind_ep_count.shape[0] != flag.shape[0]:
+                        rewind_ep_count = torch.zeros(flag.shape[0], device=flag.device)
+                    hit = flag.reshape(-1).to(dtype=torch.bool)
+                    rewind_events += int(hit.sum().item())
+                    rewind_env_steps += int(hit.shape[0])
+                    rewind_ep_count += hit.to(dtype=rewind_ep_count.dtype)
+                    done_mask = dones.reshape(-1).to(dtype=torch.bool)
+                    if bool(done_mask.any()):
+                        finished = rewind_ep_count[done_mask]
+                        rewind_ep_done += int(done_mask.sum().item())
+                        rewind_ep_hit += int((finished > 0).sum().item())
+                        rewind_ep_sum += float(finished.sum().item())
+                        rewind_ep_count[done_mask] = 0
+                if rewind_limit > 0:
+                    timestep += 1
+                    if timestep >= rewind_limit:
+                        break
             if cri_log_path:
                 cri = base.scene["robot"].data.CRI.detach()
                 peak = cri.reshape(cri.shape[0], -1).amax(dim=-1).cpu().tolist()
@@ -1246,6 +1332,41 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         if args_cli.real_time and sleep_time > 0:
             time.sleep(sleep_time)
 
+    if rewind_stats and rewind_env_steps > 0:
+        step_rate = rewind_events / rewind_env_steps
+        ep_rate = (rewind_ep_hit / rewind_ep_done) if rewind_ep_done else float("nan")
+        ep_mean = (rewind_ep_sum / rewind_ep_done) if rewind_ep_done else float("nan")
+        print(
+            "[REWIND-STATS]"
+            f" steps={rewind_env_steps}"
+            f" rewind_steps={rewind_events}"
+            f" step_rate={step_rate:.6f}"
+            f" episodes={rewind_ep_done}"
+            f" episodes_with_rewind={rewind_ep_hit}"
+            f" episode_rate={ep_rate:.6f}"
+            f" rewinds_per_episode={ep_mean:.4f}",
+            flush=True,
+        )
+    if track_stats and track is not None and track["n"] > 0:
+        n = float(track["n"])
+        vel = (track["vel_abs"] / n).detach().cpu().tolist()
+        pos = (track["pos_abs"] / n).detach().cpu().tolist()
+        cmd = (track["cmd_abs"] / n).detach().cpu().tolist()
+        within = track["vel_within"] / track["samples"] if track["samples"] else float("nan")
+        print(
+            "[TRACK-STATS]"
+            f" steps={track['n']}"
+            f" control_dt={control_dt:.6f}"
+            f" vel_within_0.05={within:.6f}",
+            flush=True,
+        )
+        for name, vel_i, pos_i, cmd_i in zip(joint_names, vel, pos, cmd):
+            print(
+                f"[TRACK] {name} mean_|qd-cmd|={vel_i:.5f} rad/s"
+                f" mean_|cmd|={cmd_i:.5f}"
+                f" mean_|q-(q0+cmd*dt)|={pos_i:.6f} rad",
+                flush=True,
+            )
     if cri_log_path and cri_rows:
         os.makedirs(os.path.dirname(cri_log_path) or ".", exist_ok=True)
         with open(cri_log_path, "w", encoding="utf-8") as handle:

@@ -8,6 +8,7 @@
 import math
 import os
 
+from isaaclab.actuators import ImplicitActuatorCfg
 from isaaclab.utils import configclass
 
 import isaaclab_tasks.manager_based.manipulation.reach.mdp as mdp
@@ -37,7 +38,7 @@ _UR10_ARM_JOINTS: tuple[str, ...] = (
 # True: one ee_link pose in the command ranges, then IK.
 # False: the joint-offset ranges in _UR10_JOINT_POSITION_RANGE.
 # UR10_START_IK=0 or 1 overrides this for a single process.
-_UR10_START_IK = False
+_UR10_START_IK = True
 if os.environ.get("UR10_START_IK") in ("0", "1"):
     _UR10_START_IK = os.environ["UR10_START_IK"] == "1"
 
@@ -58,9 +59,23 @@ class UR10CRIFReachEnvCfg(CRIFReachEnvCfg):
     def __post_init__(self):
         super().__post_init__()
 
+        # Follow the DLL joint-velocity command. UR10_CFG stays at the stock
+        # 87 N·m cap. Implicit actuators ignore velocity_limit, so only
+        # velocity_limit_sim lifts the USD speed cap to 100 rad/s.
         self.scene.robot = UR10_CFG.replace(
             prim_path="{ENV_REGEX_NS}/Robot",
             spawn=UR10_CFG.spawn.replace(func=_spawn_ur10_base_collider_only),
+            actuators={
+                "arm": ImplicitActuatorCfg(
+                    joint_names_expr=[".*"],
+                    velocity_limit=100.0,
+                    velocity_limit_sim=100.0,
+                    effort_limit=87.0,
+                    effort_limit_sim=87.0,
+                    stiffness=0.0,
+                    damping=1e25,
+                ),
+            },
         )
         ee = ["ee_link"]
         self.rewards.end_effector_position_tracking.params["asset_cfg"].body_names = ee

@@ -1825,13 +1825,17 @@ class ArticulationData:
         ``qd_cmd`` is the CBF-QP solution closest to the policy under
         ``h(u^k) + g·(u - u^k) >= 0`` on every force and pressure row.
         ``h = cri_limit - F/F_iso`` and the same for pressure. The QP takes
-        one trust-region step on the whole joint-velocity vector.         The library step is the minimum-norm correction from the force and
-        pressure derivatives. A forward that is still over the limit is kept.
+        one trust-region step on the whole joint-velocity vector. The library
+        step is the minimum-norm correction from the force and pressure
+        derivatives. A full step whose re-forward is still over the limit is
+        retried at half and quarter length. A quarter step that is still over
+        is multiplied once by the approach-gradient scale of that command.
         A zero command is stored as
         CRI 0. Each changed non-zero command is read with ``AtMotionState``.
         An unchanged command under the limit keeps ``cri_pre``.
         With the filter off the sent command is ``qd_RL``.
-        Never multiplies by a time-scale ``s``.
+        The approach scale is one factor in ``[0.05, 1]`` on the shortened step,
+        not a second search over the original policy velocity.
         Opt-in only via :meth:`enable_cri_filter_mode`. Other envs stay on AtMotionState.
         """
         if not self._cri_f_obs:

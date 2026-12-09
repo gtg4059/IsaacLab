@@ -7,11 +7,13 @@
 
 Until ``48 * 12000`` the sent command is the policy velocity, and a raw CRI
 above 1.2 pays :func:`mdp.ovf_rewind_bonus`. After that step the filter holds
-the sent command at 0.96, the pose-tracking penalties go to 0, and the
+the sent command at 0.955, the pose-tracking penalties go to 0, and the
 alive-time penalty doubles from −2 to −4. The OVF term still reads the
 unfiltered command, so a raw peak above 1.2 keeps paying. The sent
-command is the QP plus the 0.86 speed scale under 0.96. A realized
-joint-state CRI above that limit is logged as
+command is a shortened QP step along the approach gradient. A step that
+is still over 0.955 is multiplied once by that step's approach-gradient
+scale. A realized
+joint-state CRI above 0.96 is logged as
 ``Episode_CRI_Filter/filtered_ovf`` and returns the arm to the stored spawn.
 It is not a reward. The DLL does not repeat the speed check.
 
@@ -207,7 +209,8 @@ def apply_cri_f(cfg, *, joint_names: list[str], ee_body: str, arm_links: list[st
         joint_names=list(joint_names),
         scale=2.0,
         use_default_offset=True,
-        cri_limit=0.96,
+        cri_limit=0.955,
+        realized_cri_limit=0.96,
         direction_gain=0.9,
         speed_enabled=False,
         strong_cri=0.92,
@@ -254,8 +257,8 @@ class CRIFReachEnvCfg(ManagerBasedRLEnvCfg):
 
     def __post_init__(self):
         self.k = 3.2
-        self.decimation = 4
+        self.decimation = 1
         self.sim.render_interval = self.decimation
         self.episode_length_s = 10 * self.k
         self.viewer.eye = (3.5, 3.5, 3.5)
-        self.sim.dt = 1.0 / 60.0
+        self.sim.dt = 1.0 / 15.0

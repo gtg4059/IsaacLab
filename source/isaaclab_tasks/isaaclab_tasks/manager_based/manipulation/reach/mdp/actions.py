@@ -51,7 +51,8 @@ class JointVelocitySplineOffsetActionCfg(JointVelocityActionCfg):
 def _mark_filtered_cri_over(env, over: torch.Tensor, peak: torch.Tensor) -> None:
     """Remember envs whose realized joint CRI crossed the filter limit.
 
-    The sent command is already the QP plus the 0.86 speed scale under 0.96.
+    The sent command is a shortened QP step. A step still over 0.96 keeps
+    that direction and is multiplied once by the approach-gradient scale.
     This flag is the realized motion, not another speed check inside the DLL.
     ``rewind_arm_on_cri_limit`` reads it after the physics step and returns
     those arms to the stored spawn. ``peak`` is that realized CRI, kept so a
@@ -139,7 +140,7 @@ class JointVelocityCriFilterAction(JointVelocityAction):
             # Realized joint state after the filtered command. Not a reward.
             # The DLL already scaled speed by 0.86 to sit under 0.96.
             peak = self._asset.data.realized_motion_cri_peak()
-            excess = (peak - float(self.cfg.cri_limit)).clamp(min=0.0)
+            excess = (peak - float(self.cfg.realized_cri_limit)).clamp(min=0.0)
             self._ep_filtered_ovf_sum += excess.to(dtype=self._ep_filtered_ovf_sum.dtype)
             self._ep_filtered_count += 1.0
             _mark_filtered_cri_over(self._env, excess > 0, peak)
@@ -180,7 +181,8 @@ class JointVelocityCriFilterAction(JointVelocityAction):
                 float(self._asset.data.cri_filter_solves_per_step), device=self.device, dtype=torch.float32
             ),
             # Mean excess of the realized joint-state CRI over cri_limit while
-            # the filter is on. The sent command is the QP plus the 0.86 scale.
+            # the filter is on. The sent command is the shortened QP step, then
+            # one approach-gradient scale when that step is still over 0.96.
             # Pre-filter overflow stays in ovf_rewind_bonus.
             "Episode_CRI_Filter/filtered_ovf": _filtered_ovf_mean(
                 self._ep_filtered_ovf_sum[env_ids], self._ep_filtered_count[env_ids]
@@ -204,6 +206,9 @@ class JointVelocityCriFilterActionCfg(JointVelocityActionCfg):
 
     cri_limit: float = 0.96
     """CRI where ``h(x)`` is zero. A raw peak above this is projected back onto the barrier."""
+
+    realized_cri_limit: float = 0.96
+    """Realized joint-state CRI that rewinds. Kept above ``cri_limit`` so tracking error does not cross it."""
 
     cbf_alpha: float = 0.02
     """Passed through to the library. The halfspace does not use this decay."""
@@ -284,9 +289,9 @@ class JointPositionCriFilterAction(RelativeJointPositionAction):
         self._ep_delta_sum += delta
         self._ep_delta_max = torch.maximum(self._ep_delta_max, delta)
         if enabled:
-            # Realized joint state. The DLL speed scale is not checked again.
+            # Realized joint state. The DLL approach scale is not checked again.
             peak = self._asset.data.realized_motion_cri_peak()
-            excess = (peak - float(self.cfg.cri_limit)).clamp(min=0.0)
+            excess = (peak - float(self.cfg.realized_cri_limit)).clamp(min=0.0)
             self._ep_filtered_ovf_sum += excess.to(dtype=self._ep_filtered_ovf_sum.dtype)
             self._ep_filtered_count += 1.0
             _mark_filtered_cri_over(self._env, excess > 0, peak)
@@ -348,6 +353,9 @@ class JointPositionCriFilterActionCfg(RelativeJointPositionActionCfg):
 
     cri_limit: float = 0.96
     """CRI where ``h(x)`` is zero. A raw peak above this is projected back onto the barrier."""
+
+    realized_cri_limit: float = 0.96
+    """Realized joint-state CRI that rewinds. Kept above ``cri_limit`` so tracking error does not cross it."""
 
     cbf_alpha: float = 0.02
     """Passed through to the library. The halfspace does not use this decay."""

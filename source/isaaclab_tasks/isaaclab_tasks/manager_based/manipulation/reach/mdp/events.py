@@ -233,8 +233,10 @@ def rewind_arm_on_cri_limit(
     ``enabled`` is the curriculum toggle for the OVF threshold in
     ``terminations.OVF``. Separately, a filter-on step whose realized joint
     CRI is above the filter limit (the ``filtered_ovf`` excess) returns that
-    arm to the spawn even when the OVF toggle is off. The sent command stops
-    at the QP and the 0.86 scale; this check is not another DLL pass.
+    arm to the spawn even when the OVF toggle is off. The sent command is
+    a shortened QP step. A step still over 0.96 keeps that direction and
+    is multiplied once by the approach-gradient scale. This check is not
+    another DLL pass.
     The episode is not reset.
     ``_ovf_rewind_count`` is logged as ``Metrics/reach/ovf_penalty``.
     """
