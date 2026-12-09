@@ -1007,7 +1007,7 @@ def _rewind_this_step(env: ManagerBasedRLEnv) -> torch.Tensor:
     """True where the arm will return to the spawn after this reward.
 
     The OVF threshold applies only while ``rewind_on_cri`` is enabled. The
-    filter's 0.95 certificate is not scored again on the arrived joint state.
+    filter's 0.96 certificate is not scored again on the arrived joint state.
     """
     n = env.num_envs
     device = env.scene["robot"].device

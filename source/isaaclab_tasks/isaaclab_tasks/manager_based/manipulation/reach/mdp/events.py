@@ -231,7 +231,7 @@ def rewind_arm_on_cri_limit(
     """Rewind to the stored spawn when CRI crosses a limit.
 
     ``enabled`` is the curriculum toggle for the OVF threshold in
-    ``terminations.OVF``. The filter's 0.95 certificate is not scored again
+    ``terminations.OVF``. The filter's 0.96 certificate is not scored again
     on the arrived joint state, so that path does not rewind. A command the
     filter left at or above 1.99 still returns the arm while this toggle is on.
     The episode is not reset.

@@ -7,13 +7,13 @@
 
 Until ``48 * 12000`` the sent command is the policy velocity, and a raw CRI
 above 1.2 pays :func:`mdp.ovf_rewind_bonus`. After that step the filter holds
-the sent command at 0.95, the pose-tracking penalties go to 0, and the
+the sent command at 0.96, the pose-tracking penalties go to 0, and the
 alive-time penalty doubles from −2 to −4. The OVF term still reads the
 unfiltered command, so a raw peak above 1.2 keeps paying. The sent
 command is a shortened QP step along the approach gradient. A step that
-is still over 0.95 is multiplied once by that step's approach-gradient
+is still over 0.96 is multiplied once by that step's approach-gradient
 scale. The observation is that DLL value from the previous step. A command
-the filter closed at 0.95 stays 0.95. The arrived joint state is not scored
+the filter closed at 0.96 stays 0.96. The arrived joint state is not scored
 again, so ``Episode_CRI_Filter/filtered_ovf`` stays 0. A command the filter
 left at or above 1.99 still rewinds in training.
 
@@ -209,7 +209,7 @@ def apply_cri_f(cfg, *, joint_names: list[str], ee_body: str, arm_links: list[st
         joint_names=list(joint_names),
         scale=2.0,
         use_default_offset=True,
-        cri_limit=0.95,
+        cri_limit=0.96,
         realized_cri_limit=0.96,
         direction_gain=0.9,
         speed_enabled=False,
