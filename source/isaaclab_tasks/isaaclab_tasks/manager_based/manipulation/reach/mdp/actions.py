@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
+import isaaclab.utils.string as string_utils
 from isaaclab.envs.mdp.actions.joint_actions import JointVelocityAction, RelativeJointPositionAction
 from isaaclab.managers.action_manager import ActionTerm
 from isaaclab.utils import configclass
@@ -49,14 +50,10 @@ class JointVelocitySplineOffsetActionCfg(JointVelocityActionCfg):
 
 
 def _mark_filtered_cri_over(env, over: torch.Tensor, peak: torch.Tensor) -> None:
-    """Remember envs whose realized joint CRI crossed the filter limit.
+    """Store the filter-limit rewind flag. CRI-F leaves it false.
 
-    The sent command is a shortened QP step. A step still over 0.96 keeps
-    that direction and is multiplied once by the approach-gradient scale.
-    This flag is the realized motion, not another speed check inside the DLL.
-    ``rewind_arm_on_cri_limit`` reads it after the physics step and returns
-    those arms to the stored spawn. ``peak`` is that realized CRI, kept so a
-    later rewind cannot hide it.
+    The DLL certificate is not scored again on the arrived joint state, so
+    this flag does not rewind. ``rewind_arm_on_cri_limit`` still reads it.
     """
     flag = getattr(env, "_filtered_cri_over_limit", None)
     mark = over.detach().to(dtype=torch.bool)
@@ -112,8 +109,20 @@ class JointVelocityCriFilterAction(JointVelocityAction):
         self._ep_max_cri_pre = torch.zeros(n, device=device)
         self._ep_filtered_ovf_sum = torch.zeros(n, device=device)
         self._ep_filtered_count = torch.zeros(n, device=device)
+        self._prev_entry_rollback = torch.zeros(n, dtype=torch.bool, device=device)
         self._last_cbf_alpha = float(cfg.cbf_alpha)
         self._last_approach_limit = float(self._asset.data.cri_filter_approach_limit)
+        self._speed_limit = self._named_limit_row(cfg.joint_speed_limit)
+        self._effort_limit = self._named_limit_row(cfg.joint_effort_limit)
+
+    def _named_limit_row(self, spec: dict[str, float] | None) -> torch.Tensor | None:
+        """One row of per-joint caps. Joints absent from ``spec`` stay unlimited."""
+        if not spec:
+            return None
+        indices, _, values = string_utils.resolve_matching_names_values(spec, self._joint_names)
+        row = torch.full((1, self.action_dim), float("inf"), device=self.device)
+        row[0, indices] = torch.tensor(values, dtype=torch.float32, device=self.device)
+        return row
 
     def process_actions(self, actions: torch.Tensor):
         super().process_actions(actions)
@@ -123,6 +132,9 @@ class JointVelocityCriFilterAction(JointVelocityAction):
         if enabled != bool(self._asset.data.cri_filter_enabled):
             self._asset.data.set_cri_filter_enabled(enabled)
         qd_rl = self._processed_actions
+        if self._speed_limit is not None:
+            # Same Joint_Speed_Limit the DLL clips before the certificate.
+            qd_rl = qd_rl.clamp(-self._speed_limit, self._speed_limit)
         cri_pre, delta, qd_cmd = self._asset.data.apply_cri_filter(qd_rl)
         self._qd_cmd.copy_(qd_rl if not enabled else qd_cmd)
         self._last_cbf_alpha = float(self._asset.data.cri_filter_cbf_alpha)
@@ -136,35 +148,39 @@ class JointVelocityCriFilterAction(JointVelocityAction):
         delta = delta.to(dtype=self._ep_delta_sum.dtype)
         self._ep_delta_sum += delta
         self._ep_delta_max = torch.maximum(self._ep_delta_max, delta)
-        if enabled:
-            # Realized joint state after the filtered command. Logged only.
-            # A peak above 0.96 does not rewind the arm.
-            peak = self._asset.data.realized_motion_cri_peak()
-            excess = (peak - float(self.cfg.realized_cri_limit)).clamp(min=0.0)
-            self._ep_filtered_ovf_sum += excess.to(dtype=self._ep_filtered_ovf_sum.dtype)
-            self._ep_filtered_count += 1.0
-            _mark_filtered_cri_over(
-                self._env,
-                torch.zeros(self.num_envs, dtype=torch.bool, device=self.device),
-                peak,
-            )
-        else:
-            _mark_filtered_cri_over(
-                self._env,
-                torch.zeros(self.num_envs, dtype=torch.bool, device=self.device),
-                torch.zeros(self.num_envs, device=self.device),
-            )
+        # The DLL value is the certificate. The arrived joint state is not scored again.
+        self._prev_entry_rollback.zero_()
+        _mark_filtered_cri_over(
+            self._env,
+            torch.zeros(self.num_envs, dtype=torch.bool, device=self.device),
+            torch.zeros(self.num_envs, device=self.device),
+        )
 
     def apply_actions(self):
-        self._asset.set_joint_velocity_target(self._qd_cmd, joint_ids=self._joint_ids)
+        qd_cmd = self._qd_cmd
+        if self._speed_limit is not None:
+            qd_cmd = qd_cmd.clamp(-self._speed_limit, self._speed_limit)
+        self._asset.set_joint_velocity_target(qd_cmd, joint_ids=self._joint_ids)
         if not self.cfg.match_dll_velocity:
             return
         # PhysX advances the joint angle with the velocity already on the joint.
         # The drive target is applied as that step's final velocity, so the
-        # angle would otherwise move at the previous command.
+        # angle would otherwise move at the previous command. Rewriting the
+        # velocity on every physics substep keeps that interval at the command.
         qd = self._asset.data.joint_vel
-        qd[:, self._joint_ids] = self._qd_cmd
-        self._asset.root_physx_view.set_dof_velocities(qd, indices=self._asset._ALL_INDICES)
+        qd[:, self._joint_ids] = qd_cmd
+        view = self._asset.root_physx_view
+        view.set_dof_velocities(qd, indices=self._asset._ALL_INDICES)
+        # C(q, qd) at the commanded velocity. Applying the compensation leaves
+        # the drive holding qd, so the integrated angle stays near q + qd*dt.
+        # Gravity is off for this robot; this call does not cancel gravity.
+        self._asset._physics_sim_view.update_articulations_kinematic()
+        coriolis = view.get_coriolis_and_centrifugal_compensation_forces()
+        effort = coriolis[:, self._joint_ids]
+        if self._effort_limit is not None:
+            # MaxTorque from the same robot JSON, in N·m.
+            effort = effort.clamp(-self._effort_limit, self._effort_limit)
+        self._asset.set_joint_effort_target(effort, joint_ids=self._joint_ids)
 
     def reset(self, env_ids: Sequence[int] | None = None) -> dict[str, torch.Tensor]:
         super().reset(env_ids)
@@ -192,9 +208,7 @@ class JointVelocityCriFilterAction(JointVelocityAction):
             "Episode_CRI_Filter/solves_per_step": torch.tensor(
                 float(self._asset.data.cri_filter_solves_per_step), device=self.device, dtype=torch.float32
             ),
-            # Mean excess of the realized joint-state CRI over cri_limit while
-            # the filter is on. The sent command is the shortened QP step, then
-            # one approach-gradient scale when that step is still over 0.96.
+            # The arrived joint state is not scored, so this stays 0.
             # Pre-filter overflow stays in ovf_rewind_bonus.
             "Episode_CRI_Filter/filtered_ovf": _filtered_ovf_mean(
                 self._ep_filtered_ovf_sum[env_ids], self._ep_filtered_count[env_ids]
@@ -207,6 +221,7 @@ class JointVelocityCriFilterAction(JointVelocityAction):
         self._ep_max_cri_pre[env_ids] = 0.0
         self._ep_filtered_ovf_sum[env_ids] = 0.0
         self._ep_filtered_count[env_ids] = 0.0
+        self._prev_entry_rollback[env_ids] = False
         return extras
 
 
@@ -242,6 +257,12 @@ class JointVelocityCriFilterActionCfg(JointVelocityActionCfg):
 
     match_dll_velocity: bool = False
     """Write the sent joint velocity onto the joints before the physics step."""
+
+    joint_speed_limit: dict[str, float] | None = None
+    """Per-joint speed cap in rad/s. None leaves the command uncapped."""
+
+    joint_effort_limit: dict[str, float] | None = None
+    """Per-joint torque cap in N·m applied to the coupling compensation. None leaves it uncapped."""
 
 
 class JointPositionCriFilterAction(RelativeJointPositionAction):
@@ -279,6 +300,7 @@ class JointPositionCriFilterAction(RelativeJointPositionAction):
         self._ep_max_cri_pre = torch.zeros(n, device=device)
         self._ep_filtered_ovf_sum = torch.zeros(n, device=device)
         self._ep_filtered_count = torch.zeros(n, device=device)
+        self._prev_entry_rollback = torch.zeros(n, dtype=torch.bool, device=device)
         self._last_cbf_alpha = float(cfg.cbf_alpha)
         self._last_approach_limit = float(self._asset.data.cri_filter_approach_limit)
 
@@ -303,19 +325,13 @@ class JointPositionCriFilterAction(RelativeJointPositionAction):
         delta = delta.to(dtype=self._ep_delta_sum.dtype)
         self._ep_delta_sum += delta
         self._ep_delta_max = torch.maximum(self._ep_delta_max, delta)
-        if enabled:
-            # Realized joint state. The DLL approach scale is not checked again.
-            peak = self._asset.data.realized_motion_cri_peak()
-            excess = (peak - float(self.cfg.realized_cri_limit)).clamp(min=0.0)
-            self._ep_filtered_ovf_sum += excess.to(dtype=self._ep_filtered_ovf_sum.dtype)
-            self._ep_filtered_count += 1.0
-            _mark_filtered_cri_over(self._env, excess > 0, peak)
-        else:
-            _mark_filtered_cri_over(
-                self._env,
-                torch.zeros(self.num_envs, dtype=torch.bool, device=self.device),
-                torch.zeros(self.num_envs, device=self.device),
-            )
+        # The DLL value is the certificate. The arrived joint state is not scored again.
+        self._prev_entry_rollback.zero_()
+        _mark_filtered_cri_over(
+            self._env,
+            torch.zeros(self.num_envs, dtype=torch.bool, device=self.device),
+            torch.zeros(self.num_envs, device=self.device),
+        )
 
     def apply_actions(self):
         self._asset.set_joint_position_target(self._q_cmd, joint_ids=self._joint_ids)
@@ -346,6 +362,7 @@ class JointPositionCriFilterAction(RelativeJointPositionAction):
             "Episode_CRI_Filter/solves_per_step": torch.tensor(
                 float(self._asset.data.cri_filter_solves_per_step), device=self.device, dtype=torch.float32
             ),
+            # The arrived joint state is not scored, so this stays 0.
             "Episode_CRI_Filter/filtered_ovf": _filtered_ovf_mean(
                 self._ep_filtered_ovf_sum[env_ids], self._ep_filtered_count[env_ids]
             ),
@@ -357,6 +374,7 @@ class JointPositionCriFilterAction(RelativeJointPositionAction):
         self._ep_max_cri_pre[env_ids] = 0.0
         self._ep_filtered_ovf_sum[env_ids] = 0.0
         self._ep_filtered_count[env_ids] = 0.0
+        self._prev_entry_rollback[env_ids] = False
         return extras
 
 

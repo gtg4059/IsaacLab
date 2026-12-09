@@ -1182,6 +1182,8 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
             "q0": None,
             "vel_abs": torch.zeros(len(joint_names), device=env.unwrapped.device),
             "pos_abs": torch.zeros(len(joint_names), device=env.unwrapped.device),
+            "vel_max": torch.zeros(len(joint_names), device=env.unwrapped.device),
+            "pos_max": torch.zeros(len(joint_names), device=env.unwrapped.device),
             "cmd_abs": torch.zeros(len(joint_names), device=env.unwrapped.device),
             "n": 0,
             "vel_within": 0,
@@ -1216,6 +1218,8 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
             pos_err = (q1 - (track["q0"] + cmd * control_dt)).abs()
             track["vel_abs"] += vel_err.sum(dim=0)
             track["pos_abs"] += pos_err.sum(dim=0)
+            track["vel_max"] = torch.maximum(track["vel_max"], vel_err.amax(dim=0))
+            track["pos_max"] = torch.maximum(track["pos_max"], pos_err.amax(dim=0))
             track["cmd_abs"] += cmd.abs().sum(dim=0)
             track["vel_within"] += int((vel_err < 0.05).sum().item())
             track["samples"] += int(vel_err.numel())
@@ -1363,20 +1367,26 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         n = float(track["n"])
         vel = (track["vel_abs"] / n).detach().cpu().tolist()
         pos = (track["pos_abs"] / n).detach().cpu().tolist()
+        vel_max = track["vel_max"].detach().cpu().tolist()
+        pos_max = track["pos_max"].detach().cpu().tolist()
         cmd = (track["cmd_abs"] / n).detach().cpu().tolist()
         within = track["vel_within"] / track["samples"] if track["samples"] else float("nan")
         print(
             "[TRACK-STATS]"
             f" steps={track['n']}"
             f" control_dt={control_dt:.6f}"
-            f" vel_within_0.05={within:.6f}",
+            f" vel_within_0.05={within:.6f}"
+            f" max_|qd-cmd|={max(vel_max):.5f}"
+            f" max_|q-(q0+cmd*dt)|={max(pos_max):.6f}",
             flush=True,
         )
-        for name, vel_i, pos_i, cmd_i in zip(joint_names, vel, pos, cmd):
+        for name, vel_i, pos_i, vel_m, pos_m, cmd_i in zip(joint_names, vel, pos, vel_max, pos_max, cmd):
             print(
                 f"[TRACK] {name} mean_|qd-cmd|={vel_i:.5f} rad/s"
+                f" max_|qd-cmd|={vel_m:.5f}"
                 f" mean_|cmd|={cmd_i:.5f}"
-                f" mean_|q-(q0+cmd*dt)|={pos_i:.6f} rad",
+                f" mean_|q-(q0+cmd*dt)|={pos_i:.6f} rad"
+                f" max_|q-(q0+cmd*dt)|={pos_m:.6f}",
                 flush=True,
             )
     if cri_log_path and cri_rows:

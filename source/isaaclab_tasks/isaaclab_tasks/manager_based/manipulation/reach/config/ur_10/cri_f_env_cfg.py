@@ -41,6 +41,38 @@ _UR10_ARM_JOINTS: tuple[str, ...] = (
 # False: the joint-offset ranges in _UR10_JOINT_POSITION_RANGE.
 # UR10_START_IK=0 or 1 overrides this for a single process.
 _UR10_START_IK = True
+
+
+def _ur10_json_output_limits() -> tuple[dict[str, float], dict[str, float]]:
+    """Joint speed (rad/s) and torque (N·m) from the DLL UR10 model.
+
+    ``MaxTorque`` in that file is N·mm. A negative entry means no cap.
+    Index 0 is the fixed base and is skipped with the other non-revolute joints.
+    """
+    import json
+    from pathlib import Path
+
+    import isaaclab.assets.articulation as articulation_pkg
+
+    path = Path(articulation_pkg.__file__).resolve().parent / "Robot_Model" / "UNIVERSAL ROBOTS" / "UR10.json"
+    model = json.loads(path.read_text(encoding="utf-8"))["RobotModel"]
+    revolute = [i for i, kind in enumerate(model["JointType"]) if kind == "R"]
+    if len(revolute) != len(_UR10_ARM_JOINTS):
+        raise RuntimeError(
+            f"UR10.json has {len(revolute)} revolute joints, expected {len(_UR10_ARM_JOINTS)}"
+        )
+    speed: dict[str, float] = {}
+    effort: dict[str, float] = {}
+    for name, index in zip(_UR10_ARM_JOINTS, revolute):
+        cap = float(model["Joint_Speed_Limit"][index])
+        if cap > 0.0:
+            speed[name] = cap
+        torque_nmm = float(model["MaxTorque"][index])
+        if torque_nmm >= 0.0:
+            effort[name] = torque_nmm / 1000.0
+    return speed, effort
+
+
 if os.environ.get("UR10_START_IK") in ("0", "1"):
     _UR10_START_IK = os.environ["UR10_START_IK"] == "1"
 
@@ -61,13 +93,26 @@ class UR10CRIFReachEnvCfg(CRIFReachEnvCfg):
     def __post_init__(self):
         super().__post_init__()
 
-        # Follow the DLL joint-velocity command with no speed or torque cap.
+        # The certificate is a constant-velocity step, so this scene has no gravity.
+        # The rigid-body flag matches, in case a link still carries the USD setting.
+        self.sim.gravity = (0.0, 0.0, 0.0)
+        # One physics step is the 1/15 s the DLL certifies. This overwrites the
+        # base assignment with the same values.
+        self.decimation = 1
+        self.sim.dt = 1.0 / 15.0
+        self.sim.render_interval = self.decimation
+
+        # Same Joint_Speed_Limit and MaxTorque the DLL clips onto the command.
         # UR10_CFG itself is unchanged. Implicit actuators ignore velocity_limit,
         # so velocity_limit_sim is the value written onto the drive.
+        # Joint friction is cleared so it does not pull the velocity off the command
+        # during the position iterations.
+        speed_limit, effort_limit = _ur10_json_output_limits()
         self.scene.robot = UR10_CFG.replace(
             prim_path="{ENV_REGEX_NS}/Robot",
             spawn=UR10_CFG.spawn.replace(
                 func=_spawn_ur10_base_collider_only,
+                rigid_props=UR10_CFG.spawn.rigid_props.replace(disable_gravity=True),
                 articulation_props=UR10_CFG.spawn.articulation_props.replace(
                     solver_velocity_iteration_count=1,
                 ),
@@ -75,12 +120,15 @@ class UR10CRIFReachEnvCfg(CRIFReachEnvCfg):
             actuators={
                 "arm": ImplicitActuatorCfg(
                     joint_names_expr=[".*"],
-                    velocity_limit=1.0e9,
-                    velocity_limit_sim=1.0e9,
-                    effort_limit=1.0e9,
-                    effort_limit_sim=1.0e9,
+                    velocity_limit=speed_limit,
+                    velocity_limit_sim=speed_limit,
+                    effort_limit=effort_limit,
+                    effort_limit_sim=effort_limit,
                     stiffness=0.0,
                     damping=1e25,
+                    friction=0.0,
+                    dynamic_friction=0.0,
+                    viscous_friction=0.0,
                 ),
             },
         )
@@ -115,6 +163,8 @@ class UR10CRIFReachEnvCfg(CRIFReachEnvCfg):
             arm_links=mdp.UR10_ARM_LINK_NAMES,
         )
         self.actions.arm_action.match_dll_velocity = True
+        self.actions.arm_action.joint_speed_limit = speed_limit
+        self.actions.arm_action.joint_effort_limit = effort_limit
         # USD stops cancel a velocity that points further into the limit.
         # The filter certifies that velocity, so the stop has to be open.
         self.events.release_joint_position_limits = EventTerm(

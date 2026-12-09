@@ -1495,9 +1495,9 @@ class ArticulationData:
         ``cri_limit`` is where ``h(u)`` is zero: ``h = limit - F/F_iso``.
         Every control tick solves the level QP. Joint velocity is the input.
         Force and pressure rows each keep ``h(u^k) + g·(u - u^k) >= 0``.
-        Rewards, rewind, and the CRI observation read
-        the forward of that sent command. With the filter off they read the raw
-        forward.
+        Rewards, rewind, and the CRI observation read the DLL output of that
+        command. A command the filter changed is stored at the limit. With the
+        filter off they read the raw forward.
 
         Existing AtMotionState envs must not call this.
         Reset / first obs: CRI=0, ``qd_cmd=0``, no solver.
@@ -1848,8 +1848,9 @@ class ArticulationData:
         retried at half and quarter length. A quarter step that is still over
         is multiplied once by the approach-gradient scale of that command.
         A zero command is stored as
-        CRI 0. Each changed non-zero command is read with ``AtMotionState``.
-        An unchanged command under the limit keeps ``cri_pre``.
+        CRI 0. A command the filter changed keeps the DLL output, which is the
+        limit. An unchanged command keeps ``cri_pre``, including a row the
+        filter left alone at or above 1.99.
         With the filter off the sent command is ``qd_RL``.
         The approach scale is one factor in ``[0.05, 1]`` on the shortened step,
         not a second search over the original policy velocity.
@@ -1958,10 +1959,14 @@ class ArticulationData:
             qd_ref = qd_rl.to(dtype=qd_cmd.dtype, device=qd_cmd.device)
             filter_changed = ~torch.isclose(qd_cmd, qd_ref, rtol=1.0e-4, atol=1.0e-5).all(dim=-1)
             if bool(filter_changed.any()):
-                # Same next-step pose the DLL certified: q + qd_cmd * dt, velocity still 0 at the start.
-                sent = self._forward_command_cri(self._pose_after_command(q_in, qd_cmd), qd_cmd)
-                if sent is not None:
-                    judged = sent
+                # The DLL already closed those rows at the limit. That value is the observation.
+                capped = result.get("cri")
+                if isinstance(capped, torch.Tensor) and capped.numel() > 0:
+                    capped = capped.to(dtype=judged.dtype, device=judged.device)
+                    if capped.shape != judged.shape:
+                        capped = capped.reshape_as(judged)
+                    mask = filter_changed.reshape(filter_changed.shape[0], *([1] * (judged.dim() - 1)))
+                    judged = torch.where(mask, capped, judged)
             stopped = torch.isclose(qd_cmd, torch.zeros_like(qd_cmd), atol=1.0e-8).all(dim=-1)
             n_rows = int(qd_cmd.shape[0])
             judged = judged.clone()

@@ -1006,9 +1006,8 @@ def _reach_success_this_step(env: ManagerBasedRLEnv) -> torch.Tensor:
 def _rewind_this_step(env: ManagerBasedRLEnv) -> torch.Tensor:
     """True where the arm will return to the spawn after this reward.
 
-    The OVF threshold applies only while ``rewind_on_cri`` is enabled. A
-    filter-on step whose realized CRI is above 0.96 rewinds even when that
-    toggle is off, matching ``filtered_ovf``.
+    The OVF threshold applies only while ``rewind_on_cri`` is enabled. The
+    filter's 0.95 certificate is not scored again on the arrived joint state.
     """
     n = env.num_envs
     device = env.scene["robot"].device
