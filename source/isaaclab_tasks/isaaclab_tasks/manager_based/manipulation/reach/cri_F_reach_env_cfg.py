@@ -136,7 +136,7 @@ class CRIFCurriculumCfg:
             "address": "rewards.ovf_rewind_bonus.weight",
             "modify_fn": mdp.reward_weight_step_by_step,
             "modify_params": {
-                "switch_step": 48 * 3000,
+                "switch_step": 48 * 4000,
                 "initial_weight": -0.02,
                 "final_weight": -10.0,
             },
@@ -148,7 +148,7 @@ class CRIFCurriculumCfg:
             "address": "actions.arm_action.filter_enabled",
             "modify_fn": mdp.reward_weight_step_by_step,
             "modify_params": {
-                "switch_step": 48 * 12000,
+                "switch_step": 48 * 8000,
                 "initial_weight": 0.0,
                 "final_weight": 1.0,
             },
@@ -162,7 +162,7 @@ class CRIFCurriculumCfg:
             "address": "rewards.end_effector_position_tracking.weight",
             "modify_fn": mdp.reward_weight_step_by_step,
             "modify_params": {
-                "switch_step": 48 * 12000,
+                "switch_step": 48 * 8000,
                 "initial_weight": -0.2,
                 "final_weight": 0.0,
             },
@@ -174,7 +174,7 @@ class CRIFCurriculumCfg:
             "address": "rewards.end_effector_orientation_tracking.weight",
             "modify_fn": mdp.reward_weight_step_by_step,
             "modify_params": {
-                "switch_step": 48 * 12000,
+                "switch_step": 48 * 8000,
                 "initial_weight": -0.1,
                 "final_weight": 0.0,
             },
@@ -188,7 +188,7 @@ class CRIFCurriculumCfg:
             "modify_fn": mdp.reward_weight_two_steps,
             "modify_params": {
                 "first_step": 48 * 6000,
-                "second_step": 48 * 12000,
+                "second_step": 48 * 8000,
                 "initial_weight": 0.0,
                 "mid_weight": -2.0,
                 "final_weight": -4.0,
