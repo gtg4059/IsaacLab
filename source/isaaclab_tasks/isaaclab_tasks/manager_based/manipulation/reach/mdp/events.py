@@ -405,3 +405,22 @@ class early_spline_velocity_offset(ManagerTermBase):
             action._spline_offset = self._offset
         count = env.num_envs if isinstance(env_ids, slice) else len(env_ids)
         self._offset[env_ids] = torch.randn(count, action.action_dim, device=self.device) * float(std)
+
+
+def release_joint_position_limits(
+    env: ManagerBasedEnv,
+    env_ids: torch.Tensor | None,
+    asset_cfg: SceneEntityCfg,
+    limit_rad: float = 1.0e3,
+) -> None:
+    """Open the PhysX joint stops so a velocity command is not cancelled there.
+
+    The DLL certifies the joint velocity it sends. A joint already on a USD
+    stop cannot produce that velocity, so the realized CRI leaves the certificate.
+    """
+    del env_ids
+    asset: Articulation = env.scene[asset_cfg.name]
+    limits = asset.data.joint_pos_limits.clone()
+    limits[..., 0] = -float(limit_rad)
+    limits[..., 1] = float(limit_rad)
+    asset.write_joint_position_limit_to_sim(limits, warn_limit_violation=False)

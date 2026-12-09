@@ -466,11 +466,13 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     cri_rows: list[list[float]] = []
     traj_frames: list = []
     traj_cri: list[float] = []
+    traj_sim: list[float] = []
     traj_qd: list[list[float]] = []
     traj_ee: list[list[float]] = []
     traj_q: list[torch.Tensor] = []
     traj_cmd: list[torch.Tensor] = []
     traj_episodes: list[list[float]] = []
+    traj_sim_episodes: list[list[float]] = []
     traj_qd_episodes: list[list[list[float]]] = []
     traj_ee_episodes: list[list[list[float]]] = []
     traj_joint_names = (
@@ -497,6 +499,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     def _traj_clear() -> None:
         traj_frames.clear()
         traj_cri.clear()
+        traj_sim.clear()
         traj_qd.clear()
         traj_ee.clear()
         traj_q.clear()
@@ -512,8 +515,15 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
                 return
         robot = env.unwrapped.scene["robot"]
         cri = robot.data.CRI.detach()
+        # Before the first command the arm is at rest. The solver buffers are
+        # created by the filter call inside the step, so this read waits for that.
         names = list(robot.joint_names)
         index = [names.index(name) for name in traj_joint_names]
+        if traj_cri:
+            sim_peak = robot.data.realized_motion_cri_peak().detach()
+            traj_sim.append(float(sim_peak.reshape(-1)[0].item()))
+        else:
+            traj_sim.append(0.0)
         qd = robot.data.cri_filter_qd_cmd[0, index].detach().cpu().tolist()
         if frame is not None:
             traj_frames.append(frame.copy())
@@ -563,6 +573,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
             imageio.mimsave(path, list(traj_frames), fps=fps, codec="libx264", quality=8)
             print(f"[INFO] Trajectory video written: {path}  frames={len(traj_frames)}", flush=True)
         traj_episodes.append(list(traj_cri))
+        traj_sim_episodes.append(list(traj_sim))
         traj_qd_episodes.append([list(row) for row in traj_qd])
         traj_ee_episodes.append([list(row) for row in traj_ee])
         _traj_clear()
@@ -1323,7 +1334,8 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
                         if len(traj_episodes) >= trace_episodes:
                             break
                 else:
-                    _traj_grab(render=not fail_only)
+                    with torch.inference_mode():
+                        _traj_grab(render=not fail_only)
             elif not clip_marks and timestep >= args_cli.video_length:
                 break
 
@@ -1384,6 +1396,13 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
                 for step, value in enumerate(series):
                     handle.write(f"{episode},{step},{step * dt:.6f},{value:.6f}\n")
         print(f"[INFO] Max CRI traces written: {cri_csv}  episodes={len(traj_episodes)}")
+        sim_csv = os.path.join(traj_dir, f"play_{traj_stem}_sim_cri.csv")
+        with open(sim_csv, "w", encoding="utf-8") as handle:
+            handle.write("episode,step,time_s,filter_cri,sim_cri\n")
+            for episode, (filt, sim) in enumerate(zip(traj_episodes, traj_sim_episodes), start=1):
+                for step, (filt_v, sim_v) in enumerate(zip(filt, sim)):
+                    handle.write(f"{episode},{step},{step * dt:.6f},{filt_v:.6f},{sim_v:.6f}\n")
+        print(f"[INFO] Filter and sim CRI traces written: {sim_csv}  episodes={len(traj_sim_episodes)}")
         qd_csv = os.path.join(traj_dir, f"play_{traj_stem}_joint_vel.csv")
         with open(qd_csv, "w", encoding="utf-8") as handle:
             handle.write("episode,step,time_s," + ",".join(traj_joint_names) + "\n")

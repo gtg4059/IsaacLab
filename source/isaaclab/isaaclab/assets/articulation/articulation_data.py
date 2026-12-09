@@ -1744,6 +1744,23 @@ class ArticulationData:
                 flush=True,
             )
 
+    def _pose_after_command(self, q_in: torch.Tensor, qd_cmd: torch.Tensor) -> torch.Tensor:
+        """Pose after holding ``qd_cmd`` for one control step, starting from rest.
+
+        Matches ``NormalizeCbfDtSec`` in the filter: ``SFD_CBF_DT`` or 1/15 s.
+        """
+        raw = os.environ.get("SFD_CBF_DT", "")
+        try:
+            dt = float(raw) if raw else 0.0
+        except ValueError:
+            dt = 0.0
+        if not (dt > 1.0e-6):
+            dt = 1.0 / 15.0
+        qd = qd_cmd if qd_cmd.dtype == q_in.dtype else qd_cmd.to(dtype=q_in.dtype)
+        if qd.shape != q_in.shape:
+            qd = qd.reshape_as(q_in)
+        return q_in + qd * dt
+
     def _forward_command_cri(self, q_in: torch.Tensor, qd_cmd: torch.Tensor) -> torch.Tensor | None:
         """CRI of one joint-velocity command. Does not run the CBF QP.
 
@@ -1941,7 +1958,8 @@ class ArticulationData:
             qd_ref = qd_rl.to(dtype=qd_cmd.dtype, device=qd_cmd.device)
             filter_changed = ~torch.isclose(qd_cmd, qd_ref, rtol=1.0e-4, atol=1.0e-5).all(dim=-1)
             if bool(filter_changed.any()):
-                sent = self._forward_command_cri(q_in, qd_cmd)
+                # Same next-step pose the DLL certified: q + qd_cmd * dt, velocity still 0 at the start.
+                sent = self._forward_command_cri(self._pose_after_command(q_in, qd_cmd), qd_cmd)
                 if sent is not None:
                     judged = sent
             stopped = torch.isclose(qd_cmd, torch.zeros_like(qd_cmd), atol=1.0e-8).all(dim=-1)
@@ -1982,8 +2000,9 @@ class ArticulationData:
     def _verify_cri_filter_reforward(
         self, q_in: torch.Tensor, qd_cmd: torch.Tensor, cri_limit: float
     ) -> None:
-        """Offline re-forward: CRI(q, qd_cmd) should stay near the QP barrier. Not on the hot path."""
-        cri_after = self.solver.RunSolver_CUDA_CRI_AtMotionState(q_in, self._cri_dll_qd(qd_cmd))
+        """Offline re-forward: CRI(q + qd_cmd * dt, qd_cmd) should stay near the QP barrier."""
+        q_next = self._pose_after_command(q_in, qd_cmd)
+        cri_after = self.solver.RunSolver_CUDA_CRI_AtMotionState(q_next, self._cri_dll_qd(qd_cmd))
         if cri_after is None:
             return
         max_after = float(cri_after.amax().item())

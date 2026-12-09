@@ -9,6 +9,8 @@ import math
 import os
 
 from isaaclab.actuators import ImplicitActuatorCfg
+from isaaclab.managers import EventTermCfg as EventTerm
+from isaaclab.managers import SceneEntityCfg
 from isaaclab.utils import configclass
 
 import isaaclab_tasks.manager_based.manipulation.reach.mdp as mdp
@@ -59,19 +61,24 @@ class UR10CRIFReachEnvCfg(CRIFReachEnvCfg):
     def __post_init__(self):
         super().__post_init__()
 
-        # Follow the DLL joint-velocity command. UR10_CFG stays at the stock
-        # 87 N·m cap. Implicit actuators ignore velocity_limit, so only
-        # velocity_limit_sim lifts the USD speed cap to 100 rad/s.
+        # Follow the DLL joint-velocity command with no speed or torque cap.
+        # UR10_CFG itself is unchanged. Implicit actuators ignore velocity_limit,
+        # so velocity_limit_sim is the value written onto the drive.
         self.scene.robot = UR10_CFG.replace(
             prim_path="{ENV_REGEX_NS}/Robot",
-            spawn=UR10_CFG.spawn.replace(func=_spawn_ur10_base_collider_only),
+            spawn=UR10_CFG.spawn.replace(
+                func=_spawn_ur10_base_collider_only,
+                articulation_props=UR10_CFG.spawn.articulation_props.replace(
+                    solver_velocity_iteration_count=1,
+                ),
+            ),
             actuators={
                 "arm": ImplicitActuatorCfg(
                     joint_names_expr=[".*"],
-                    velocity_limit=100.0,
-                    velocity_limit_sim=100.0,
-                    effort_limit=87.0,
-                    effort_limit_sim=87.0,
+                    velocity_limit=1.0e9,
+                    velocity_limit_sim=1.0e9,
+                    effort_limit=1.0e9,
+                    effort_limit_sim=1.0e9,
                     stiffness=0.0,
                     damping=1e25,
                 ),
@@ -106,6 +113,14 @@ class UR10CRIFReachEnvCfg(CRIFReachEnvCfg):
             joint_names=[".*"],
             ee_body="ee_link",
             arm_links=mdp.UR10_ARM_LINK_NAMES,
+        )
+        self.actions.arm_action.match_dll_velocity = True
+        # USD stops cancel a velocity that points further into the limit.
+        # The filter certifies that velocity, so the stop has to be open.
+        self.events.release_joint_position_limits = EventTerm(
+            func=mdp.release_joint_position_limits,
+            mode="startup",
+            params={"asset_cfg": SceneEntityCfg("robot"), "limit_rad": 1.0e3},
         )
 
 

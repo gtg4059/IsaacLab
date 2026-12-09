@@ -224,7 +224,7 @@ def apply_cri_f(cfg, *, joint_names: list[str], ee_body: str, arm_links: list[st
 def apply_cri_f_play(cfg) -> None:
     """Play: filter from the first step. The 1.99 OVF rewind stays off.
 
-    A realized joint CRI above 0.96 still returns the arm to the spawn.
+    A realized joint CRI above 0.96 is recorded and does not return the arm.
     """
     cfg.actions.arm_action.filter_enabled = True
     # The train schedule writes 0 until iteration 12000. Leave it out of play

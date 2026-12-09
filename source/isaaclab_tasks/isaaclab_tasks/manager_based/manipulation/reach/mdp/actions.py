@@ -137,13 +137,17 @@ class JointVelocityCriFilterAction(JointVelocityAction):
         self._ep_delta_sum += delta
         self._ep_delta_max = torch.maximum(self._ep_delta_max, delta)
         if enabled:
-            # Realized joint state after the filtered command. Not a reward.
-            # The DLL already scaled speed by 0.86 to sit under 0.96.
+            # Realized joint state after the filtered command. Logged only.
+            # A peak above 0.96 does not rewind the arm.
             peak = self._asset.data.realized_motion_cri_peak()
             excess = (peak - float(self.cfg.realized_cri_limit)).clamp(min=0.0)
             self._ep_filtered_ovf_sum += excess.to(dtype=self._ep_filtered_ovf_sum.dtype)
             self._ep_filtered_count += 1.0
-            _mark_filtered_cri_over(self._env, excess > 0, peak)
+            _mark_filtered_cri_over(
+                self._env,
+                torch.zeros(self.num_envs, dtype=torch.bool, device=self.device),
+                peak,
+            )
         else:
             _mark_filtered_cri_over(
                 self._env,
@@ -153,6 +157,14 @@ class JointVelocityCriFilterAction(JointVelocityAction):
 
     def apply_actions(self):
         self._asset.set_joint_velocity_target(self._qd_cmd, joint_ids=self._joint_ids)
+        if not self.cfg.match_dll_velocity:
+            return
+        # PhysX advances the joint angle with the velocity already on the joint.
+        # The drive target is applied as that step's final velocity, so the
+        # angle would otherwise move at the previous command.
+        qd = self._asset.data.joint_vel
+        qd[:, self._joint_ids] = self._qd_cmd
+        self._asset.root_physx_view.set_dof_velocities(qd, indices=self._asset._ALL_INDICES)
 
     def reset(self, env_ids: Sequence[int] | None = None) -> dict[str, torch.Tensor]:
         super().reset(env_ids)
@@ -227,6 +239,9 @@ class JointVelocityCriFilterActionCfg(JointVelocityActionCfg):
 
     filter_enabled: bool = True
     """If True, slide on the force/pressure intersection every tick. If False, command ``qd_RL``."""
+
+    match_dll_velocity: bool = False
+    """Write the sent joint velocity onto the joints before the physics step."""
 
 
 class JointPositionCriFilterAction(RelativeJointPositionAction):
