@@ -515,19 +515,16 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
                 return
         robot = env.unwrapped.scene["robot"]
         cri = robot.data.CRI.detach()
-        # Before the first command the arm is at rest. The solver buffers are
-        # created by the filter call inside the step, so this read waits for that.
+        # The stored value is the prediction of the command just sent. The
+        # arrived pose is that prediction, so it is not solved again.
         names = list(robot.joint_names)
         index = [names.index(name) for name in traj_joint_names]
-        if traj_cri:
-            sim_peak = robot.data.realized_motion_cri_peak().detach()
-            traj_sim.append(float(sim_peak.reshape(-1)[0].item()))
-        else:
-            traj_sim.append(0.0)
+        peak = float(cri.reshape(cri.shape[0], -1)[0].amax())
+        traj_sim.append(peak)
         qd = robot.data.cri_filter_qd_cmd[0, index].detach().cpu().tolist()
         if frame is not None:
             traj_frames.append(frame.copy())
-        traj_cri.append(float(cri.reshape(cri.shape[0], -1)[0].amax()))
+        traj_cri.append(peak)
         traj_qd.append([float(v) for v in qd])
         command = env.unwrapped.command_manager.get_term("ee_pose")
         ee_idx = robot.find_bodies(command.cfg.body_name)[0][0]

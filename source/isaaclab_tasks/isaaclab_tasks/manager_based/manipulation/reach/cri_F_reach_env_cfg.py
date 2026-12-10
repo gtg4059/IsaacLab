@@ -12,9 +12,10 @@ alive-time penalty doubles from −2 to −4. The OVF term still reads the
 unfiltered command, so a raw peak above 1.2 keeps paying. The sent
 command is a shortened QP step along the approach gradient. A step that
 is still over 0.96 is multiplied once by that step's approach-gradient
-scale. The observation is that DLL value from the previous step. A command
-the filter closed at 0.96 stays 0.96. The arrived joint state is not scored
-again, so ``Episode_CRI_Filter/filtered_ovf`` stays 0. A command the filter
+scale. The stored CRI is the prediction ``CRI(q + qd_cmd * dt, qd_cmd)``.
+The observation is that prediction from the previous step. The current
+joint state is the same prediction, so it is not scored again, and
+``Episode_CRI_Filter/filtered_ovf`` stays 0. A command the filter
 left at or above 1.99 still rewinds in training.
 
 The arm action calls ``run_cri_filter`` so the CRI observation stays
@@ -67,7 +68,7 @@ class CRIFObservationsCfg:
             params={"command_name": "ee_pose", "asset_cfg": SceneEntityCfg("robot", body_names="ee_link")},
             noise=Unoise(n_min=-0.002, n_max=0.002),
         )
-        # Previous step's CRI of the sent command. Filter off: that is the raw forward.
+        # Previous step's prediction CRI(q + qd_cmd * dt, qd_cmd).
         CRI = ObsTerm(func=mdp.cri_filter_pre)
         joint_pos = ObsTerm(func=mdp.joint_pos, noise=Unoise(n_min=-0.001, n_max=0.001))
         joint_vel = ObsTerm(func=mdp.joint_vel, noise=Unoise(n_min=-0.001, n_max=0.001))

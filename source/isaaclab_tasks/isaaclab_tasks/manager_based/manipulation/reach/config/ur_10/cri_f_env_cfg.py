@@ -163,6 +163,8 @@ class UR10CRIFReachEnvCfg(CRIFReachEnvCfg):
             arm_links=mdp.UR10_ARM_LINK_NAMES,
         )
         self.actions.arm_action.match_dll_velocity = True
+        # Reach reads this pose: the constant-velocity step the command certifies.
+        self.actions.arm_action.commit_pose = True
         self.actions.arm_action.joint_speed_limit = speed_limit
         self.actions.arm_action.joint_effort_limit = effort_limit
         # USD stops cancel a velocity that points further into the limit.

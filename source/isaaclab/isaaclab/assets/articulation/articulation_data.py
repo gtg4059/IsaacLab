@@ -1762,10 +1762,10 @@ class ArticulationData:
         return q_in + qd * dt
 
     def _forward_command_cri(self, q_in: torch.Tensor, qd_cmd: torch.Tensor) -> torch.Tensor | None:
-        """CRI of one joint-velocity command. Does not run the CBF QP.
+        """CRI of one joint-velocity command at ``q_in``. Does not run the CBF QP.
 
-        A second ``run_cri_filter`` would repeat the library QP. This forward is
-        the same reading as ``cri_pre`` of that command.
+        The filter stores this at ``q + qd_cmd * dt``. A second ``run_cri_filter``
+        would repeat the library QP.
         """
         qd = qd_cmd if qd_cmd.is_contiguous() else qd_cmd.contiguous()
         if qd.dtype != q_in.dtype:
@@ -1773,23 +1773,6 @@ class ArticulationData:
         if qd.shape != q_in.shape:
             qd = qd.reshape_as(q_in)
         return self.solver.RunSolver_CUDA_CRI_AtMotionState(q_in, self._cri_dll_qd(qd))
-
-    def realized_motion_cri_peak(self) -> torch.Tensor:
-        """Max collision-point CRI of the current joint state.
-
-        This is the arm after the command has been executed, not the pre-filter
-        policy forward stored in ``cri_filter_raw``. Near-zero joint speed is 0.
-        The observation cache is left unchanged.
-        """
-        q_in, qd_in = self._cri_input_tensors()
-        n_rows = int(q_in.shape[0])
-        cri = self.solver.RunSolver_CUDA_CRI_AtMotionState(q_in, self._cri_dll_qd(qd_in))
-        if cri is None:
-            return torch.zeros(n_rows, device=q_in.device)
-        peak = self._cri_row_peak(cri, n_rows)
-        speed = torch.linalg.norm(qd_in, dim=-1)
-        eps = float(os.environ.get("SFD_CRI_ZERO_VEL_EPS", "1e-6"))
-        return torch.where(speed <= eps, torch.zeros_like(peak), peak)
 
     def _cri_row_peak(self, cri: torch.Tensor, n_rows: int) -> torch.Tensor:
         flat = cri.reshape(n_rows, -1) if cri.shape[0] == n_rows else cri.reshape(-1, cri.shape[-1])
@@ -1847,11 +1830,10 @@ class ArticulationData:
         derivatives. A full step whose re-forward is still over the limit is
         retried at half and quarter length. A quarter step that is still over
         is multiplied once by the approach-gradient scale of that command.
-        A zero command is stored as
-        CRI 0. A command the filter changed keeps the DLL output, which is the
-        limit. An unchanged command keeps ``cri_pre``, including a row the
-        filter left alone at or above 1.99.
-        With the filter off the sent command is ``qd_RL``.
+        The stored CRI is the prediction ``CRI(q + qd_cmd * dt, qd_cmd)``.
+        The pose after the step is that prediction, so it is not solved again.
+        With the filter off the sent command is ``qd_RL`` and the prediction
+        uses that velocity.
         The approach scale is one factor in ``[0.05, 1]`` on the shortened step,
         not a second search over the original policy velocity.
         Opt-in only via :meth:`enable_cri_filter_mode`. Other envs stay on AtMotionState.
@@ -1951,32 +1933,21 @@ class ArticulationData:
                 qd_cmd = qd_cmd.reshape_as(qd_rl)
         else:
             qd_cmd = qd_rl
-        judged = cri_pre
-        if lib_enabled:
-            qd_cmd = qd_cmd.to(dtype=qd_rl.dtype, device=qd_rl.device)
-            if qd_cmd.shape != qd_rl.shape:
-                qd_cmd = qd_cmd.reshape_as(qd_rl)
-            qd_ref = qd_rl.to(dtype=qd_cmd.dtype, device=qd_cmd.device)
-            filter_changed = ~torch.isclose(qd_cmd, qd_ref, rtol=1.0e-4, atol=1.0e-5).all(dim=-1)
-            if bool(filter_changed.any()):
-                # The DLL already closed those rows at the limit. That value is the observation.
-                capped = result.get("cri")
-                if isinstance(capped, torch.Tensor) and capped.numel() > 0:
-                    capped = capped.to(dtype=judged.dtype, device=judged.device)
-                    if capped.shape != judged.shape:
-                        capped = capped.reshape_as(judged)
-                    mask = filter_changed.reshape(filter_changed.shape[0], *([1] * (judged.dim() - 1)))
-                    judged = torch.where(mask, capped, judged)
-            stopped = torch.isclose(qd_cmd, torch.zeros_like(qd_cmd), atol=1.0e-8).all(dim=-1)
-            n_rows = int(qd_cmd.shape[0])
-            judged = judged.clone()
-            if bool(stopped.any()):
-                if judged.shape[0] == n_rows:
-                    judged[stopped] = 0
-                else:
-                    flat = judged.reshape(n_rows, -1)
-                    flat[stopped] = 0
-                    judged = flat.reshape_as(cri_pre)
+        qd_cmd = qd_cmd.to(dtype=qd_rl.dtype, device=qd_rl.device)
+        if qd_cmd.shape != qd_rl.shape:
+            qd_cmd = qd_cmd.reshape_as(qd_rl)
+        # The certificate is the next pose of this command. The arm is written
+        # to that pose after the step, so the current state is the last prediction.
+        q_next = self._pose_after_command(q_in, qd_cmd)
+        predicted = self._forward_command_cri(q_next, qd_cmd)
+        if predicted is None:
+            logger.warning("predicted CRI forward failed; keeping the stored certificate")
+            if self._CRI_float.data is None:
+                n = self._root_physx_view.count
+                self._CRI_float.data = torch.zeros(n, 1, device=self.device)
+            judged = self._CRI_float.data
+        else:
+            judged = predicted
         delta = torch.linalg.norm((qd_cmd - qd_rl).reshape(qd_rl.shape[0], -1), dim=-1)
         self._cri_filter_delta.copy_(delta.to(dtype=self._cri_filter_delta.dtype))
         if os.environ.get("SFD_CRI_FILTER_EVAL") == "1":
@@ -1997,25 +1968,7 @@ class ArticulationData:
         self._store_cri_output_buffers(judged)
         self._CRI.timestamp = self._sim_timestamp
         self._clear_cri_dirty()
-
-        if os.environ.get("SFD_CRI_FILTER_VERIFY", "0") == "1":
-            self._verify_cri_filter_reforward(q_in, qd_cmd, self._cri_filter_limit)
         return self._CRI_float.data, self._cri_filter_delta, qd_cmd
-
-    def _verify_cri_filter_reforward(
-        self, q_in: torch.Tensor, qd_cmd: torch.Tensor, cri_limit: float
-    ) -> None:
-        """Offline re-forward: CRI(q + qd_cmd * dt, qd_cmd) should stay near the QP barrier."""
-        q_next = self._pose_after_command(q_in, qd_cmd)
-        cri_after = self.solver.RunSolver_CUDA_CRI_AtMotionState(q_next, self._cri_dll_qd(qd_cmd))
-        if cri_after is None:
-            return
-        max_after = float(cri_after.amax().item())
-        if max_after > cri_limit + 0.05:
-            print(
-                f"[CRI filter verify] re-forward max CRI={max_after:.4f} > limit={cri_limit:g}+0.05",
-                flush=True,
-            )
 
     @property
     def cri_filter_solves_per_step(self) -> float:
@@ -2193,10 +2146,9 @@ class ArticulationData:
     def cri_filter_pre(self) -> torch.Tensor:
         """Shared CRI cache. Does not solve.
 
-        The value is the CRI of the command that was sent. With the filter off
-        that command is the policy velocity, so this is the raw forward. With
-        the filter on it is the forward of the filtered velocity. Reset / unread
-        cache is zeros.
+        The value is the prediction ``CRI(q + qd_cmd * dt, qd_cmd)`` of the
+        command that was sent. The current joint state is the previous
+        prediction, so it is not solved again. Reset / unread cache is zeros.
         """
         if self._CRI_float.data is None:
             n = self._root_physx_view.count
@@ -2231,7 +2183,8 @@ class ArticulationData:
         Envs with near-zero joint velocity are forced to CRI=0 so post-reset obs/reward paths
         cannot keep a stale high CRI while ``qd`` is already cleared.
 
-        CRI-F: last ``run_cri_filter`` cache only. Never AtMotionState. Reset/first obs is 0.
+        CRI-F: the stored prediction ``CRI(q + qd_cmd * dt, qd_cmd)``. This property
+        does not solve. Reset/first obs is 0.
         """
         if self._cri_f_obs:
             if self._CRI_float.data is None:

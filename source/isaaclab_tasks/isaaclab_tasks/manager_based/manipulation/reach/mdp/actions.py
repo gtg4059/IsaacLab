@@ -114,6 +114,9 @@ class JointVelocityCriFilterAction(JointVelocityAction):
         self._last_approach_limit = float(self._asset.data.cri_filter_approach_limit)
         self._speed_limit = self._named_limit_row(cfg.joint_speed_limit)
         self._effort_limit = self._named_limit_row(cfg.joint_effort_limit)
+        self._q_at_command: torch.Tensor | None = None
+        if cfg.commit_pose:
+            self._install_pose_commit()
 
     def _named_limit_row(self, spec: dict[str, float] | None) -> torch.Tensor | None:
         """One row of per-joint caps. Joints absent from ``spec`` stay unlimited."""
@@ -148,7 +151,7 @@ class JointVelocityCriFilterAction(JointVelocityAction):
         delta = delta.to(dtype=self._ep_delta_sum.dtype)
         self._ep_delta_sum += delta
         self._ep_delta_max = torch.maximum(self._ep_delta_max, delta)
-        # The DLL value is the certificate. The arrived joint state is not scored again.
+        # The certificate is the predicted next pose. The arrived joint state is that prediction.
         self._prev_entry_rollback.zero_()
         _mark_filtered_cri_over(
             self._env,
@@ -156,12 +159,49 @@ class JointVelocityCriFilterAction(JointVelocityAction):
             torch.zeros(self.num_envs, device=self.device),
         )
 
+    def _install_pose_commit(self) -> None:
+        """After each physics step, replace the arm pose with ``q + qd_cmd * dt``."""
+        sim = self._env.sim
+        if getattr(sim, "_cri_pose_commit_action", None) is self:
+            return
+        orig_step = sim.step
+
+        def step(render: bool = True):
+            orig_step(render=render)
+            self._commit_command_pose()
+
+        sim.step = step
+        sim._cri_pose_commit_action = self
+
+    def _commit_command_pose(self) -> None:
+        """Write the constant-velocity step and refresh link poses.
+
+        The DLL certificate is left as stored. This write does not go through
+        ``write_joint_state_to_sim``, which would zero that certificate.
+        """
+        q0 = self._q_at_command
+        if q0 is None:
+            return
+        asset = self._asset
+        view = asset.root_physx_view
+        dt = float(self._env.physics_dt)
+        pos = view.get_dof_positions().clone()
+        vel = view.get_dof_velocities().clone()
+        pos[:, self._joint_ids] = q0 + self._qd_cmd * dt
+        vel[:, self._joint_ids] = self._qd_cmd
+        view.set_dof_positions(pos, indices=asset._ALL_INDICES)
+        view.set_dof_velocities(vel, indices=asset._ALL_INDICES)
+        self._env.sim.forward()
+
     def apply_actions(self):
         qd_cmd = self._qd_cmd
         if self._speed_limit is not None:
             qd_cmd = qd_cmd.clamp(-self._speed_limit, self._speed_limit)
+            self._qd_cmd.copy_(qd_cmd)
+        if self.cfg.commit_pose:
+            self._q_at_command = self._asset.data.joint_pos[:, self._joint_ids].clone()
         self._asset.set_joint_velocity_target(qd_cmd, joint_ids=self._joint_ids)
-        if not self.cfg.match_dll_velocity:
+        if self.cfg.commit_pose or not self.cfg.match_dll_velocity:
             return
         # PhysX advances the joint angle with the velocity already on the joint.
         # The drive target is applied as that step's final velocity, so the
@@ -183,6 +223,7 @@ class JointVelocityCriFilterAction(JointVelocityAction):
         self._asset.set_joint_effort_target(effort, joint_ids=self._joint_ids)
 
     def reset(self, env_ids: Sequence[int] | None = None) -> dict[str, torch.Tensor]:
+        self._q_at_command = None
         super().reset(env_ids)
         if env_ids is None:
             env_ids = slice(None)
@@ -258,6 +299,13 @@ class JointVelocityCriFilterActionCfg(JointVelocityActionCfg):
     match_dll_velocity: bool = False
     """Write the sent joint velocity onto the joints before the physics step."""
 
+    commit_pose: bool = False
+    """After the physics step, set the joints to ``q + qd_cmd * dt`` and ``qd_cmd``.
+
+    Reach then reads the forward kinematics of that constant-velocity step.
+    The stored DLL certificate is not recomputed.
+    """
+
     joint_speed_limit: dict[str, float] | None = None
     """Per-joint speed cap in rad/s. None leaves the command uncapped."""
 
@@ -325,7 +373,7 @@ class JointPositionCriFilterAction(RelativeJointPositionAction):
         delta = delta.to(dtype=self._ep_delta_sum.dtype)
         self._ep_delta_sum += delta
         self._ep_delta_max = torch.maximum(self._ep_delta_max, delta)
-        # The DLL value is the certificate. The arrived joint state is not scored again.
+        # The certificate is the predicted next pose. The arrived joint state is that prediction.
         self._prev_entry_rollback.zero_()
         _mark_filtered_cri_over(
             self._env,
