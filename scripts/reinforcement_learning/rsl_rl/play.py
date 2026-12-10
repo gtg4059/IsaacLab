@@ -475,6 +475,10 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     traj_sim_episodes: list[list[float]] = []
     traj_qd_episodes: list[list[list[float]]] = []
     traj_ee_episodes: list[list[list[float]]] = []
+    traj_results: list[str] = []
+    traj_rewind_counts: list[int] = []
+    attempt_rewinds = 0
+    rewind_seen = 0.0
     traj_joint_names = (
         "shoulder_pan_joint",
         "shoulder_lift_joint",
@@ -511,8 +515,6 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         frame = None
         if record_frames and render:
             frame = env.unwrapped.render()
-            if frame is None:
-                return
         robot = env.unwrapped.scene["robot"]
         cri = robot.data.CRI.detach()
         # The stored value is the prediction of the command just sent. The
@@ -557,15 +559,18 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
             if frame is not None:
                 traj_frames.append(frame.copy())
 
-    def _traj_flush() -> None:
+    def _traj_flush(failed: bool) -> None:
+        nonlocal attempt_rewinds
         if not traj_cri:
             return
         os.makedirs(traj_dir, exist_ok=True)
         index = len(traj_episodes) + 1
+        result = "fail" if failed else "reach"
+        suffix = "_fail" if failed else ""
         if traj_frames:
             import imageio.v2 as imageio
 
-            path = os.path.join(traj_dir, f"play_{traj_stem}_traj{index}.mp4")
+            path = os.path.join(traj_dir, f"play_{traj_stem}_traj{index}{suffix}.mp4")
             fps = max(1, int(round(1.0 / dt)))
             imageio.mimsave(path, list(traj_frames), fps=fps, codec="libx264", quality=8)
             print(f"[INFO] Trajectory video written: {path}  frames={len(traj_frames)}", flush=True)
@@ -573,6 +578,13 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         traj_sim_episodes.append(list(traj_sim))
         traj_qd_episodes.append([list(row) for row in traj_qd])
         traj_ee_episodes.append([list(row) for row in traj_ee])
+        traj_results.append(result)
+        traj_rewind_counts.append(attempt_rewinds)
+        print(
+            f"[TRAJ] episode={index} result={result} rewinds={attempt_rewinds} steps={len(traj_cri) - 1}",
+            flush=True,
+        )
+        attempt_rewinds = 0
         _traj_clear()
     motion_path = os.environ.get("SFD_PLAY_MOTION_TXT")
     motion_rows: list[tuple[float, list[float], list[float], int]] = []
@@ -1225,6 +1237,24 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         arm.apply_actions = _track_apply
         env.unwrapped.scene.update = _track_update
 
+    if trace_episodes:
+        _orig_reset_idx = env.unwrapped._reset_idx
+
+        def _reset_idx_keep_arrival(env_ids, _orig=_orig_reset_idx):
+            # Episode reset replaces the arrival pose. Keep that pose when it
+            # belongs to the attempt being recorded.
+            hit = False
+            if isinstance(env_ids, torch.Tensor):
+                flat = env_ids.reshape(-1)
+                hit = bool((flat == 0).any().item()) if flat.numel() else False
+            else:
+                hit = 0 in list(env_ids)
+            if hit and traj_cri:
+                _traj_grab(render=not fail_only)
+            return _orig(env_ids)
+
+        env.unwrapped._reset_idx = _reset_idx_keep_arrival
+
     # simulate environment
     while simulation_app.is_running():
         start_time = time.time()
@@ -1312,6 +1342,18 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
             if clip_marks and timestep >= clip_end:
                 break
             if trace_episodes:
+                count = getattr(base, "_ovf_rewind_count", None)
+                if isinstance(count, torch.Tensor) and count.numel() > 0:
+                    now = float(count.reshape(-1)[0].item())
+                    if now > rewind_seen + 0.5:
+                        gained = int(round(now - rewind_seen))
+                        attempt_rewinds += gained
+                        rewind_seen = now
+                        _traj_clear()
+                        print(
+                            f"[INFO] Rewind at step {timestep}, later samples are the attempt",
+                            flush=True,
+                        )
                 ended = _done_flag(dones) or len(traj_cri) >= 600
                 if ended:
                     timed_out = bool(base.termination_manager.time_outs[0].item())
@@ -1320,6 +1362,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
                         if fail_seen % 25 == 0:
                             print(f"[INFO] Fail search skipped {fail_seen} reaches", flush=True)
                         _traj_clear()
+                        attempt_rewinds = 0
                         if fail_seen >= fail_limit:
                             print(f"[INFO] No timeout in {fail_limit} episodes", flush=True)
                             break
@@ -1331,7 +1374,11 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
                             )
                             with torch.inference_mode():
                                 _render_saved_motion()
-                        _traj_flush()
+                        if not traj_cri:
+                            with torch.inference_mode():
+                                _traj_grab(render=not fail_only)
+                        reached = _done_flag(dones) and not timed_out
+                        _traj_flush(failed=not reached)
                         if len(traj_episodes) >= trace_episodes:
                             break
                 else:
@@ -1426,6 +1473,14 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
                     vals = ",".join(f"{v:.6f}" for v in row)
                     handle.write(f"{episode},{step},{step * dt:.6f},{vals}\n")
         print(f"[INFO] EE traces written: {ee_csv}  episodes={len(traj_ee_episodes)}")
+        result_csv = os.path.join(traj_dir, f"play_{traj_stem}_result.csv")
+        with open(result_csv, "w", encoding="utf-8") as handle:
+            handle.write("episode,result,rewinds,steps\n")
+            for episode, (result, rewinds, series) in enumerate(
+                zip(traj_results, traj_rewind_counts, traj_episodes), start=1
+            ):
+                handle.write(f"{episode},{result},{rewinds},{max(len(series) - 1, 0)}\n")
+        print(f"[INFO] Attempt results written: {result_csv}", flush=True)
         for episode, (cri_series, qd_series) in enumerate(zip(traj_episodes, traj_qd_episodes), start=1):
             mid_zero = [
                 step

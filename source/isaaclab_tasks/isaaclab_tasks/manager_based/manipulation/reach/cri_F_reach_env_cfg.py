@@ -15,8 +15,9 @@ is still over 0.96 is multiplied once by that step's approach-gradient
 scale. The stored CRI is the prediction ``CRI(q + qd_cmd * dt, qd_cmd)``.
 The observation is that prediction from the previous step. The current
 joint state is the same prediction, so it is not scored again, and
-``Episode_CRI_Filter/filtered_ovf`` stays 0. A command the filter
-left at or above 1.99 still rewinds in training.
+``Episode_CRI_Filter/filtered_ovf`` stays 0. A predicted CRI above 1.99
+rewinds the arm to the spawn in training and in play. The episode keeps
+its goal. Play records the attempt that starts at that rewind.
 
 The arm action calls ``run_cri_filter`` so the CRI observation stays
 :func:`mdp.cri_filter_pre`. ``filter_enabled`` is False until the curriculum
@@ -223,9 +224,9 @@ def apply_cri_f(cfg, *, joint_names: list[str], ee_body: str, arm_links: list[st
 
 
 def apply_cri_f_play(cfg) -> None:
-    """Play: filter from the first step. The 1.99 OVF rewind stays off.
+    """Play: filter from the first step, and rewind when predicted CRI exceeds 1.99.
 
-    The DLL certificate is the observation. The arrived joint state is not scored.
+    The episode keeps its goal. A later timeout is a failed attempt.
     """
     cfg.actions.arm_action.filter_enabled = True
     # The train schedule writes 0 until iteration 12000. Leave it out of play
@@ -233,8 +234,8 @@ def apply_cri_f_play(cfg) -> None:
     if cfg.curriculum is not None and hasattr(cfg.curriculum, "cri_filter_enabled"):
         cfg.curriculum.cri_filter_enabled = None
     if hasattr(cfg.events, "rewind_on_cri"):
-        cfg.events.rewind_on_cri.params["enabled"] = False
-    # A timeout does not restore the attempt's spawn.
+        cfg.events.rewind_on_cri.params["enabled"] = True
+    # A timeout does not restore the attempt's spawn. The 1.99 event does.
     cfg.events.reset_robot_joints.params["keep_failed_spawn"] = False
 
 
