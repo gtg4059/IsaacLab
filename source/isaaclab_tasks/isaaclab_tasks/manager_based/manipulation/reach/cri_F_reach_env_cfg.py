@@ -5,19 +5,23 @@
 
 """Shared CRI-F reach. Robot, EE body, and arm joints live in the robot configs.
 
-Until ``48 * 12000`` the sent command is the policy velocity, and a raw CRI
+Until ``48 * 8000`` the sent command is the policy velocity, and a raw CRI
 above 1.2 pays :func:`mdp.ovf_rewind_bonus`. After that step the filter holds
-the sent command at 0.96, the pose-tracking penalties go to 0, and the
-alive-time penalty doubles from −2 to −4. The OVF term still reads the
-unfiltered command, so a raw peak above 1.2 keeps paying. The sent
+the sent command at 0.96 and the pose-tracking penalties go to 0. ``is_alive``
+stays 0. A reach pays 400 and draws a new target in the same ranges; the arm
+stays. The next IK is the timeout that starts the following episode. The OVF
+term still reads the unfiltered command, so a raw peak above 1.2 keeps paying. The sent
 command is a shortened QP step along the approach gradient. A step that
 is still over 0.96 is multiplied once by that step's approach-gradient
 scale. The stored CRI is the prediction ``CRI(q + qd_cmd * dt, qd_cmd)``.
 The observation is that prediction from the previous step. The current
 joint state is the same prediction, so it is not scored again, and
-``Episode_CRI_Filter/filtered_ovf`` stays 0. A predicted CRI above 1.99
-rewinds the arm to the spawn in training and in play. The episode keeps
-its goal. Play records the attempt that starts at that rewind.
+``Episode_CRI_Filter/filtered_ovf`` stays 0. A predicted CRI above 0.96 is
+stored as-is during training: the command is not scaled, and that value is
+the next observation. Rewind waits until the prediction exceeds 1.99.
+Play, and only play, multiplies such a command by 0.1 and stores
+``CRI(q + qd_scaled * dt, qd_scaled)``. The episode keeps its goal. Play
+records the attempt that starts at a 1.99 rewind.
 
 The arm action calls ``run_cri_filter`` so the CRI observation stays
 :func:`mdp.cri_filter_pre`. ``filter_enabled`` is False until the curriculum
@@ -39,9 +43,11 @@ from dataclasses import MISSING
 
 from isaaclab.envs import ManagerBasedRLEnvCfg
 from isaaclab.managers import CurriculumTermCfg as CurrTerm
+from isaaclab.managers import EventTermCfg as EventTerm
 from isaaclab.managers import ObservationGroupCfg as ObsGroup
 from isaaclab.managers import ObservationTermCfg as ObsTerm
 from isaaclab.managers import SceneEntityCfg
+from isaaclab.managers import TerminationTermCfg as DoneTerm
 from isaaclab.utils import configclass
 from isaaclab.utils.noise import AdditiveUniformNoiseCfg as Unoise
 
@@ -107,7 +113,7 @@ class CRIFCommandsCfg:
         origin_body_name=MISSING,
         debug_vis=False,
         resampling_time_range=(48, 48),
-        # Timeout keeps this target. Reach success draws a new one.
+        # The timer is longer than the episode. A reach resamples below.
         keep_command_until_success=True,
         ranges=mdp.UniformPoseTrigCommandCfg.PolarRanges(
             pos_th=MISSING,
@@ -128,8 +134,8 @@ class CRIFCommandsCfg:
 class CRIFCurriculumCfg:
     """CRI-F schedule. One iteration is 48 env steps.
 
-    The filter turns on at ``48 * 12000``. At that step the pose-tracking
-    penalties go to 0 and the alive-time penalty doubles from −2 to −4.
+    The filter turns on at ``48 * 8000``. At that step the pose-tracking
+    penalties go to 0. ``is_alive`` stays 0 for the whole run.
     """
 
     ovf_rewind_bonus_weight = CurrTerm(
@@ -182,7 +188,7 @@ class CRIFCurriculumCfg:
             },
         },
     )
-    # −2 from iteration 6000, then twice that when the filter turns on.
+    # Held at 0. Reaching resamples the target instead of charging alive time.
     is_alive_weight = CurrTerm(
         func=mdp.modify_term_cfg,
         params={
@@ -192,8 +198,8 @@ class CRIFCurriculumCfg:
                 "first_step": 48 * 6000,
                 "second_step": 48 * 8000,
                 "initial_weight": 0.0,
-                "mid_weight": -2.0,
-                "final_weight": -4.0,
+                "mid_weight": 0.0,
+                "final_weight": 0.0,
             },
         },
     )
@@ -221,14 +227,38 @@ def apply_cri_f(cfg, *, joint_names: list[str], ee_body: str, arm_links: list[st
     )
     cfg.observations.policy.ee_pose_error.params["asset_cfg"].body_names = [ee_body]
     cfg.observations.policy.link_lin_vel.params["asset_cfg"].body_names = list(arm_links)
+    # A timeout is a new episode, so it draws a new arm. A reach does not.
+    cfg.events.reset_robot_joints.params["keep_failed_spawn"] = False
+    cfg.events.resample_ee_pose_on_reach = EventTerm(
+        func=mdp.resample_ee_pose_command_on_reach,
+        mode="interval",
+        interval_range_s=(0.0, 0.0),
+        params={
+            "command_name": "ee_pose",
+            "asset_cfg": SceneEntityCfg("robot", body_names=[ee_body]),
+            "max_distance": 0.05,
+            "max_angle_rad": 0.05,
+            "max_lin_vel": float("inf"),
+        },
+    )
 
 
 def apply_cri_f_play(cfg) -> None:
     """Play: filter from the first step, and rewind when predicted CRI exceeds 1.99.
 
-    The episode keeps its goal. A later timeout is a failed attempt.
+    A prediction at or above 0.96 is sent at 10% speed and its CRI is computed
+    again. Training does not take that branch. The episode keeps its goal. A
+    later timeout is a failed attempt.
     """
     cfg.actions.arm_action.filter_enabled = True
+    cfg.actions.arm_action.hard_scale_check = True
+    # One filmed attempt. A reach ends the episode instead of drawing another goal.
+    cfg.terminations.reach_success = DoneTerm(
+        func=mdp.reach_success,
+        params={"reward_term_name": "reach_success_bonus"},
+        time_out=False,
+    )
+    cfg.events.resample_ee_pose_on_reach = None
     # The train schedule writes 0 until iteration 12000. Leave it out of play
     # so the filter stays on from the first reset.
     if cfg.curriculum is not None and hasattr(cfg.curriculum, "cri_filter_enabled"):
@@ -258,6 +288,10 @@ class CRIFReachEnvCfg(ManagerBasedRLEnvCfg):
     curriculum: CRIFCurriculumCfg = CRIFCurriculumCfg()
 
     def __post_init__(self):
+        self.rewards.reach_success_bonus.weight = 400.0
+        self.rewards.is_alive.weight = 0.0
+        # A reach draws a new target and leaves the arm. Only a timeout runs IK.
+        self.terminations.reach_success = None
         self.k = 3.2
         self.decimation = 1
         self.sim.render_interval = self.decimation

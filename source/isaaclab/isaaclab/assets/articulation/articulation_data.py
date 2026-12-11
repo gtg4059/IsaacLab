@@ -1774,6 +1774,38 @@ class ArticulationData:
             qd = qd.reshape_as(q_in)
         return self.solver.RunSolver_CUDA_CRI_AtMotionState(q_in, self._cri_dll_qd(qd))
 
+    def recheck_hard_scaled_cri(
+        self, qd_cmd: torch.Tensor, scale: float = 0.1, limit: float = 0.96
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Recompute the certificate after removing 90% of a command at or above ``limit``.
+
+        ``scale`` 0.1 is that deceleration. Rows under ``limit`` keep their command
+        and the certificate already stored. Training does not call this. Play does,
+        and the returned command is what the arm executes.
+        """
+        stored = self._CRI_float.data
+        q_in = self._cri_filter_q
+        if not isinstance(stored, torch.Tensor) or not isinstance(q_in, torch.Tensor):
+            return stored, qd_cmd
+        n = int(qd_cmd.shape[0])
+        over = self._cri_row_peak(stored, n) >= float(limit)
+        if not bool(over.any()):
+            return stored, qd_cmd
+        qd_new = qd_cmd.clone()
+        qd_new[over] = qd_cmd[over] * float(scale)
+        predicted = self._forward_command_cri(self._pose_after_command(q_in, qd_new), qd_new)
+        if not isinstance(predicted, torch.Tensor):
+            return stored, qd_cmd
+        flat_stored = stored.reshape(n, -1)
+        flat_predicted = predicted.reshape(n, -1)
+        flat = flat_stored.clone()
+        flat[over] = flat_predicted[over]
+        self._store_cri_output_buffers(flat.reshape_as(stored))
+        if isinstance(self._cri_filter_qd_cmd, torch.Tensor) and self._cri_filter_qd_cmd.shape == qd_new.shape:
+            self._cri_filter_qd_cmd.copy_(qd_new.to(dtype=self._cri_filter_qd_cmd.dtype))
+        self._CRI.timestamp = self._sim_timestamp
+        return self._CRI_float.data, qd_new
+
     def _cri_row_peak(self, cri: torch.Tensor, n_rows: int) -> torch.Tensor:
         flat = cri.reshape(n_rows, -1) if cri.shape[0] == n_rows else cri.reshape(-1, cri.shape[-1])
         if flat.shape[0] != n_rows:

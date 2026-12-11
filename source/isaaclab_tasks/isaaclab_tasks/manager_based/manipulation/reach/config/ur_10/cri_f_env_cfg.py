@@ -37,7 +37,7 @@ _UR10_ARM_JOINTS: tuple[str, ...] = (
     "wrist_3_joint",
 )
 
-# True: one ee_link pose in the command ranges, then IK.
+# True: one ee_link pose in the command ranges, then the UR10 analytical IK.
 # False: the joint-offset ranges in _UR10_JOINT_POSITION_RANGE.
 # UR10_START_IK=0 or 1 overrides this for a single process.
 _UR10_START_IK = True
@@ -147,9 +147,9 @@ class UR10CRIFReachEnvCfg(CRIFReachEnvCfg):
         self.commands.ee_pose.ranges.pitch = (-math.pi, math.pi)
         self.commands.ee_pose.ranges.yaw = (-math.pi, math.pi)
 
-        # Timeout and OVF restore that joint spawn in either mode.
+        # A timeout draws a new IK pose. A CRI rewind restores this episode's spawn.
         if _UR10_START_IK:
-            use_ee_ik_reset(self, _UR10_ARM_JOINTS, "ee_link")
+            use_ee_ik_reset(self, _UR10_ARM_JOINTS, "ee_link", ik_solver="analytical")
         else:
             self.events.reset_robot_joints.params["position_range"] = dict(_UR10_JOINT_POSITION_RANGE)
             self.events.reset_robot_joints.params["velocity_range"] = {

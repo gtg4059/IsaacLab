@@ -57,7 +57,7 @@ class FrankaCRIFReachEnvCfg(CRIFReachEnvCfg):
         self.commands.ee_pose.ranges.pitch = (-math.pi, math.pi)
         self.commands.ee_pose.ranges.yaw = (-math.pi, math.pi)
         # Fresh spawn: one panda_hand pose in the position and angle ranges above, then IK.
-        # Timeout and OVF restore that joint spawn.
+        # A timeout draws a new IK pose. A CRI rewind restores this episode's spawn.
         arm = [
             name
             for name in FRANKA_PANDA_CFG.init_state.joint_pos
