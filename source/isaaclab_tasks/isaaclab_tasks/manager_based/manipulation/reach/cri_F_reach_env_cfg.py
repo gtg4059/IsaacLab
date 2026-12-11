@@ -5,10 +5,10 @@
 
 """Shared CRI-F reach. Robot, EE body, and arm joints live in the robot configs.
 
-Until ``48 * 4000`` a reach ends the episode. The target is not redrawn inside
-that episode. After that step a reach pays 400, draws a new target in the same
-ranges, and the arm stays. The next IK is the timeout that starts the following
-episode. ``is_alive`` stays 0.
+Until ``48 * 4000`` a reach ends the episode and pays 600. The target is not
+redrawn inside that episode. After that step a reach pays 200, draws a new
+target in the same ranges, and the arm stays. The next IK is the timeout that
+starts the following episode. ``is_alive`` stays 0.
 
 Until ``48 * 8000`` the sent command is the policy velocity, and a raw CRI
 above 1.2 pays :func:`mdp.ovf_rewind_bonus`. After that step the filter holds
@@ -222,7 +222,11 @@ class CRIFActionsCfg:
 
 @configclass
 class CRIFRewardsCfg:
-    """CRI-F rewards. Tracking stays until the filter turns on. A reach pays 400."""
+    """CRI-F rewards. Tracking stays until the filter turns on.
+
+    A reach that resets the episode pays 600. After ``_ONE_SHOT_UNTIL`` a reach
+    redraws the target and pays 200.
+    """
 
     end_effector_position_tracking = RewTerm(
         func=mdp.position_command_error,
@@ -253,10 +257,11 @@ class CRIFRewardsCfg:
     )
     clean_attempt_time = RewTerm(func=mdp.clean_attempt_time_bonus, weight=0.0)
     # One-shot +1 on the arrival step. weight * dt is the paid bonus.
-    # Staying in the gate does not keep paying. Position and orientation only.
+    # 600 while that arrival resets the episode, then 200 once a reach redraws
+    # the target. Staying in the gate does not keep paying.
     reach_success_bonus = RewTerm(
         func=mdp.ReachSuccessCriteria,
-        weight=400.0,
+        weight=600.0,
         params={
             "command_name": "ee_pose",
             "asset_cfg": SceneEntityCfg("robot", body_names="ee_link"),
@@ -343,10 +348,10 @@ class CRIFEventCfg:
 class CRIFCurriculumCfg:
     """CRI-F schedule. One iteration is 48 env steps.
 
-    Until ``_ONE_SHOT_UNTIL`` a reach ends the episode. After that step the
-    reach termination turns off and a reach redraws the target. The filter
-    turns on at ``_FILTER_ON_STEP``, and the pose-tracking penalties go to 0.
-    ``is_alive`` stays 0 for the whole run.
+    Until ``_ONE_SHOT_UNTIL`` a reach ends the episode and pays 600. After that
+    step the reach termination turns off, a reach redraws the target, and the
+    bonus falls to 200. The filter turns on at ``_FILTER_ON_STEP``, and the
+    pose-tracking penalties go to 0. ``is_alive`` stays 0 for the whole run.
     """
 
     ovf_rewind_bonus_weight = CurrTerm(
@@ -371,6 +376,19 @@ class CRIFCurriculumCfg:
                 "switch_step": _ONE_SHOT_UNTIL,
                 "initial_weight": 1.0,
                 "final_weight": 0.0,
+            },
+        },
+    )
+    # 600 while a reach resets the episode, then 200 while a reach redraws the target.
+    reach_success_bonus_weight = CurrTerm(
+        func=mdp.modify_term_cfg,
+        params={
+            "address": "rewards.reach_success_bonus.weight",
+            "modify_fn": mdp.reward_weight_step_by_step,
+            "modify_params": {
+                "switch_step": _ONE_SHOT_UNTIL,
+                "initial_weight": 600.0,
+                "final_weight": 200.0,
             },
         },
     )
@@ -468,6 +486,7 @@ def apply_cri_f_play(cfg) -> None:
         cfg.curriculum.cri_filter_enabled = None
         cfg.curriculum.reach_success_enabled = None
         cfg.curriculum.resample_on_reach_enabled = None
+        cfg.curriculum.reach_success_bonus_weight = None
     if hasattr(cfg.events, "rewind_on_cri"):
         cfg.events.rewind_on_cri.params["enabled"] = True
     # A timeout does not restore the attempt's spawn. The 1.99 event does.
