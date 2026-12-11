@@ -500,6 +500,14 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
             return bool(done_value.flatten()[0].item())
         return bool(done_value)
 
+    def _sample_reached() -> bool:
+        """True when the last recorded sample is inside the reach gate."""
+        if not traj_ee:
+            return False
+        ex, ey, ez, gx, gy, gz, ang = traj_ee[-1]
+        dist = ((ex - gx) ** 2 + (ey - gy) ** 2 + (ez - gz) ** 2) ** 0.5
+        return dist <= 0.05 and ang <= 0.05
+
     def _traj_clear() -> None:
         traj_frames.clear()
         traj_cri.clear()
@@ -1354,9 +1362,10 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
                             f"[INFO] Rewind at step {timestep}, later samples are the attempt",
                             flush=True,
                         )
-                ended = _done_flag(dones) or len(traj_cri) >= 600
+                reached_now = _sample_reached()
+                ended = reached_now or _done_flag(dones) or len(traj_cri) >= 600
                 if ended:
-                    timed_out = bool(base.termination_manager.time_outs[0].item())
+                    timed_out = False if reached_now else bool(base.termination_manager.time_outs[0].item())
                     if fail_only and not timed_out:
                         fail_seen += 1
                         if fail_seen % 25 == 0:

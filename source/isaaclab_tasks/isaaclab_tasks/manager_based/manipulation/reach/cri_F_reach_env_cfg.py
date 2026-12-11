@@ -252,7 +252,7 @@ def apply_cri_f_play(cfg) -> None:
     """
     cfg.actions.arm_action.filter_enabled = True
     cfg.actions.arm_action.hard_scale_check = True
-    # One filmed attempt. A reach ends the episode instead of drawing another goal.
+    # One filmed attempt. The log stops at the first reach; a later target is not recorded.
     cfg.terminations.reach_success = DoneTerm(
         func=mdp.reach_success,
         params={"reward_term_name": "reach_success_bonus"},
