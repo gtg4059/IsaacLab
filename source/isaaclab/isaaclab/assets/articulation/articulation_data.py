@@ -1862,10 +1862,10 @@ class ArticulationData:
         derivatives. A full step whose re-forward is still over the limit is
         retried at half and quarter length. A quarter step that is still over
         is multiplied once by the approach-gradient scale of that command.
-        The stored CRI is the prediction ``CRI(q + qd_cmd * dt, qd_cmd)``.
-        The pose after the step is that prediction, so it is not solved again.
-        With the filter off the sent command is ``qd_RL`` and the prediction
-        uses that velocity.
+        The stored CRI is ``cri_next``, ``CRI(q + qd_cmd * dt, qd_cmd)`` from this
+        ``run_cri_filter`` call. A second AtMotionState runs only when that field
+        is absent. With the filter off the sent command is ``qd_RL`` and
+        ``cri_next`` is still that next-pose forward.
         The approach scale is one factor in ``[0.05, 1]`` on the shortened step,
         not a second search over the original policy velocity.
         Opt-in only via :meth:`enable_cri_filter_mode`. Other envs stay on AtMotionState.
@@ -1968,18 +1968,23 @@ class ArticulationData:
         qd_cmd = qd_cmd.to(dtype=qd_rl.dtype, device=qd_rl.device)
         if qd_cmd.shape != qd_rl.shape:
             qd_cmd = qd_cmd.reshape_as(qd_rl)
-        # The certificate is the next pose of this command. The arm is written
-        # to that pose after the step, so the current state is the last prediction.
-        q_next = self._pose_after_command(q_in, qd_cmd)
-        predicted = self._forward_command_cri(q_next, qd_cmd)
-        if predicted is None:
-            logger.warning("predicted CRI forward failed; keeping the stored certificate")
-            if self._CRI_float.data is None:
-                n = self._root_physx_view.count
-                self._CRI_float.data = torch.zeros(n, 1, device=self.device)
-            judged = self._CRI_float.data
+        # cri_next is CRI(q + qd_cmd * dt, qd_cmd) from the same run_cri_filter call.
+        # AtMotionState remains the fallback for a library that does not export it,
+        # and for play paths that change qd_cmd after the call.
+        cri_next = result.get("cri_next")
+        if isinstance(cri_next, torch.Tensor) and cri_next.numel() > 0:
+            judged = cri_next
         else:
-            judged = predicted
+            q_next = self._pose_after_command(q_in, qd_cmd)
+            predicted = self._forward_command_cri(q_next, qd_cmd)
+            if predicted is None:
+                logger.warning("predicted CRI forward failed; keeping the stored certificate")
+                if self._CRI_float.data is None:
+                    n = self._root_physx_view.count
+                    self._CRI_float.data = torch.zeros(n, 1, device=self.device)
+                judged = self._CRI_float.data
+            else:
+                judged = predicted
         delta = torch.linalg.norm((qd_cmd - qd_rl).reshape(qd_rl.shape[0], -1), dim=-1)
         self._cri_filter_delta.copy_(delta.to(dtype=self._cri_filter_delta.dtype))
         if os.environ.get("SFD_CRI_FILTER_EVAL") == "1":
