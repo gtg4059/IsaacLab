@@ -380,6 +380,18 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         env_cfg.viewer.env_index = 0
         env_cfg.viewer.eye = (1.8, -1.8, 1.3)
         env_cfg.viewer.lookat = (0.0, 0.0, 0.6)
+    # One recording of the training episode: a reach draws a new target and the video keeps going.
+    hold_reach = os.environ.get("SFD_PLAY_HOLD_REACH") == "1"
+    if hold_reach and getattr(getattr(env_cfg, "terminations", None), "reach_success", None) is not None:
+        env_cfg.terminations.reach_success.params["enabled"] = False
+        resample = getattr(getattr(env_cfg, "events", None), "resample_ee_pose_on_reach", None)
+        if resample is not None:
+            resample.params["enabled"] = True
+        curriculum = getattr(env_cfg, "curriculum", None)
+        if curriculum is not None:
+            for name in ("reach_success_enabled", "resample_on_reach_enabled"):
+                if hasattr(curriculum, name):
+                    setattr(curriculum, name, None)
     # create isaac environment
     clip_spec = os.environ.get("SFD_PLAY_CLIPS", "").strip()
     env = gym.make(
@@ -1362,10 +1374,18 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
                             f"[INFO] Rewind at step {timestep}, later samples are the attempt",
                             flush=True,
                         )
-                reached_now = _sample_reached()
+                reached_now = False if hold_reach else _sample_reached()
                 ended = reached_now or _done_flag(dones) or len(traj_cri) >= 600
                 if ended:
-                    timed_out = False if reached_now else bool(base.termination_manager.time_outs[0].item())
+                    if hold_reach:
+                        timed_out = not any(
+                            ((row[0] - row[3]) ** 2 + (row[1] - row[4]) ** 2 + (row[2] - row[5]) ** 2) ** 0.5
+                            <= 0.05
+                            and row[6] <= 0.05
+                            for row in traj_ee
+                        )
+                    else:
+                        timed_out = False if reached_now else bool(base.termination_manager.time_outs[0].item())
                     if fail_only and not timed_out:
                         fail_seen += 1
                         if fail_seen % 25 == 0:

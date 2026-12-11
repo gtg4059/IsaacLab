@@ -19,7 +19,6 @@ from isaaclab_tasks.manager_based.manipulation.reach.cri_F_reach_env_cfg import 
     apply_cri_f,
     apply_cri_f_play,
 )
-from isaaclab_tasks.manager_based.manipulation.reach.cri_reach_env_cfg import _spawn_ur10_base_collider_only
 from isaaclab_tasks.manager_based.manipulation.reach.mdp.ik_start import use_ee_ik_reset
 
 ##
@@ -108,12 +107,13 @@ class UR10CRIFReachEnvCfg(CRIFReachEnvCfg):
         # Joint friction is cleared so it does not pull the velocity off the command
         # during the position iterations.
         speed_limit, effort_limit = _ur10_json_output_limits()
+        # Link colliders stay, and self-collision is on. The asset leaves that flag off.
         self.scene.robot = UR10_CFG.replace(
             prim_path="{ENV_REGEX_NS}/Robot",
             spawn=UR10_CFG.spawn.replace(
-                func=_spawn_ur10_base_collider_only,
                 rigid_props=UR10_CFG.spawn.rigid_props.replace(disable_gravity=True),
                 articulation_props=UR10_CFG.spawn.articulation_props.replace(
+                    enabled_self_collisions=True,
                     solver_velocity_iteration_count=1,
                 ),
             ),

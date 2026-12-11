@@ -207,11 +207,17 @@ class UniformPoseTrigCommand(CommandTrigTerm):
         return extras
 
     def _keep_failed_command(self, env_ids: torch.Tensor) -> torch.Tensor:
-        """True when this reset is a timeout or OVF, and not a reach success."""
+        """True when this reset is a timeout or OVF, and not a reach success.
+
+        A disabled ``reach_success`` term counts as absent, so every reset
+        resamples. CRI-F turns that term off after the one-shot phase.
+        """
         keep = torch.zeros(env_ids.numel(), dtype=torch.bool, device=self.device)
         term = getattr(self._env, "termination_manager", None)
         names = getattr(term, "active_terms", None)
         if term is None or names is None or "reach_success" not in names:
+            return keep
+        if not term.get_term_cfg("reach_success").params.get("enabled", True):
             return keep
         failed = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         if "time_out" in names:

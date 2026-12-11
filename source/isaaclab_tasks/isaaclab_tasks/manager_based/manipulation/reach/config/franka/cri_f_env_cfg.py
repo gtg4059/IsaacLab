@@ -42,7 +42,15 @@ class FrankaCRIFReachEnvCfg(CRIFReachEnvCfg):
     def __post_init__(self):
         super().__post_init__()
         """Isaac Lab Panda: default pose, hand along +z, arm joints only."""
-        self.scene.robot = FRANKA_PANDA_CFG.replace(prim_path="{ENV_REGEX_NS}/Robot")
+        # The Panda asset already enables self-collision. State it on this robot config.
+        self.scene.robot = FRANKA_PANDA_CFG.replace(
+            prim_path="{ENV_REGEX_NS}/Robot",
+            spawn=FRANKA_PANDA_CFG.spawn.replace(
+                articulation_props=FRANKA_PANDA_CFG.spawn.articulation_props.replace(
+                    enabled_self_collisions=True,
+                ),
+            ),
+        )
         hand = ["panda_hand"]
         self.rewards.end_effector_position_tracking.params["asset_cfg"].body_names = hand
         self.rewards.end_effector_orientation_tracking.params["asset_cfg"].body_names = hand

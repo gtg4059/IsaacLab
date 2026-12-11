@@ -339,14 +339,16 @@ def resample_ee_pose_command_on_reach(
     max_ang_vel: float | None = None,
     max_lin_acc: float = float("inf"),
     max_ang_acc: float = float("inf"),
+    enabled: bool | float = True,
 ) -> None:
     """Resample the pose command for environments that satisfy reach success criteria.
 
     ``max_lin_vel`` is the combined twist ``||(v, ω)||_2``. ``max_ang_vel`` is unused.
+    ``enabled`` false skips the draw. CRI-F turns it on after the one-shot phase.
     """
     from isaaclab.envs import ManagerBasedRLEnv
 
-    if not isinstance(env, ManagerBasedRLEnv):
+    if not enabled or not isinstance(env, ManagerBasedRLEnv):
         return
     sat = reach_success_criteria(
         env,

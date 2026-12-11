@@ -31,8 +31,15 @@ _CRITERIA_KEYS = (
 def reach_success(
     env: ManagerBasedRLEnv,
     reward_term_name: str = "reach_success_bonus",
+    enabled: bool | float = True,
 ) -> torch.Tensor:
-    """Terminate when EE satisfies success thresholds from the reach bonus reward term."""
+    """Terminate when EE satisfies success thresholds from the reach bonus reward term.
+
+    ``enabled`` false keeps the term registered and returns no dones. CRI-F uses that
+    to leave the one-shot phase without dropping the term from the manager.
+    """
+    if not enabled:
+        return torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
     term_cfg = env.reward_manager.get_term_cfg(reward_term_name)
     func = term_cfg.func
     if isinstance(func, ReachSuccessCriteria):
