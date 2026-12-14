@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
@@ -189,11 +190,108 @@ class JointVelocityCriFilterAction(JointVelocityAction):
         dt = float(self._env.physics_dt)
         pos = view.get_dof_positions().clone()
         vel = view.get_dof_velocities().clone()
-        pos[:, self._joint_ids] = q0 + self._qd_cmd * dt
+        q_phys = pos[:, self._joint_ids].clone()
+        qd_phys = vel[:, self._joint_ids].clone()
+        cri_path = os.environ.get("SFD_CRI_STATE_COMPARE", "")
+        pos_phys = pos.clone() if cri_path else None
+        vel_phys = vel.clone() if cri_path else None
+        q_base, q_dll = self._dll_pose(q0, dt)
+        pos[:, self._joint_ids] = q_dll
         vel[:, self._joint_ids] = self._qd_cmd
         view.set_dof_positions(pos, indices=asset._ALL_INDICES)
         view.set_dof_velocities(vel, indices=asset._ALL_INDICES)
         self._env.sim.forward()
+        self._append_step_compare(q_base, q_dll, q_phys, qd_phys, dt)
+        if cri_path and pos_phys is not None and vel_phys is not None:
+            self._append_cri_compare(pos_phys, vel_phys, cri_path, dt)
+
+    def _dll_pose(self, q0: torch.Tensor, dt: float) -> tuple[torch.Tensor, torch.Tensor]:
+        """DLL next pose ``q + qd_cmd * dt`` from the position that entered the filter."""
+        q_base = q0
+        q_filter = self._asset.data.cri_filter_q
+        if isinstance(q_filter, torch.Tensor) and q_filter.ndim == 2 and q_filter.shape[0] == q0.shape[0]:
+            q_sel = q_filter[:, self._joint_ids]
+            if q_sel.shape == q0.shape:
+                q_base = q_sel.to(dtype=q0.dtype, device=q0.device)
+        return q_base, q_base + self._qd_cmd * dt
+
+    def _append_step_compare(
+        self,
+        q_base: torch.Tensor,
+        q_dll: torch.Tensor,
+        q_phys: torch.Tensor,
+        qd_phys: torch.Tensor,
+        dt: float,
+    ) -> None:
+        """One row of PhysX-before-commit versus the DLL pose. Off unless the path is set."""
+        path = os.environ.get("SFD_CRI_STEP_COMPARE", "")
+        if not path:
+            return
+        ids = self._joint_ids
+        view = self._asset.root_physx_view
+        pos_after = view.get_dof_positions()
+        vel_after = view.get_dof_velocities()
+        qd = self._qd_cmd
+        q_store = pos_after[:, ids]
+        qd_store = vel_after[:, ids]
+
+        def pack(err: torch.Tensor) -> tuple[float, float]:
+            row = err[0]
+            return float(row.norm()), float(row.abs().max())
+
+        q_base_l2, q_base_max = pack(q_base - self._q_at_command)
+        q_phys_l2, q_phys_max = pack(q_phys - q_dll)
+        qd_phys_l2, qd_phys_max = pack(qd_phys - qd)
+        q_store_l2, q_store_max = pack(q_store - q_dll)
+        qd_store_l2, qd_store_max = pack(qd_store - qd)
+        step = int(getattr(self, "_compare_step", 0))
+        self._compare_step = step + 1
+        new_file = not os.path.exists(path)
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        with open(path, "a", encoding="utf-8") as handle:
+            if new_file:
+                handle.write(
+                    "step,t_s,q_base_l2,q_base_max,q_phys_l2,q_phys_max,"
+                    "qd_phys_l2,qd_phys_max,q_store_l2,q_store_max,qd_store_l2,qd_store_max\n"
+                )
+            handle.write(
+                f"{step},{step * dt:.6f},{q_base_l2:.9e},{q_base_max:.9e},"
+                f"{q_phys_l2:.9e},{q_phys_max:.9e},{qd_phys_l2:.9e},{qd_phys_max:.9e},"
+                f"{q_store_l2:.9e},{q_store_max:.9e},{qd_store_l2:.9e},{qd_store_max:.9e}\n"
+            )
+
+    def _cri_peak(self, q: torch.Tensor, qd: torch.Tensor) -> float:
+        """AtMotionState peak. Does not replace the stored certificate."""
+        cri = self._asset.data._forward_command_cri(
+            q.detach().to(dtype=torch.float64).contiguous(),
+            qd.detach().to(dtype=torch.float64).contiguous(),
+        )
+        if not isinstance(cri, torch.Tensor) or cri.numel() == 0:
+            return float("nan")
+        return float(cri.reshape(cri.shape[0], -1).amax(dim=-1)[0])
+
+    def _append_cri_compare(
+        self, pos_phys: torch.Tensor, vel_phys: torch.Tensor, path: str, dt: float
+    ) -> None:
+        """DLL certificate versus AtMotionState of the simulation joints."""
+        stored = self._asset.data.cri_filter_pre
+        dll = float(stored.reshape(stored.shape[0], -1).amax(dim=-1)[0])
+        view = self._asset.root_physx_view
+        pos_store = view.get_dof_positions().clone()
+        vel_store = view.get_dof_velocities().clone()
+        sim = self._cri_peak(pos_store, vel_store)
+        phys = self._cri_peak(pos_phys, vel_phys)
+        step = int(getattr(self, "_cri_compare_step", 0))
+        self._cri_compare_step = step + 1
+        new_file = not os.path.exists(path)
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        with open(path, "a", encoding="utf-8") as handle:
+            if new_file:
+                handle.write("step,t_s,dll_cri,sim_cri,phys_cri,abs_sim,abs_phys\n")
+            handle.write(
+                f"{step},{step * dt:.6f},{dll:.9f},{sim:.9f},{phys:.9f},"
+                f"{abs(sim - dll):.9f},{abs(phys - dll):.9f}\n"
+            )
 
     def apply_actions(self):
         qd_cmd = self._qd_cmd
@@ -203,12 +301,14 @@ class JointVelocityCriFilterAction(JointVelocityAction):
         if self.cfg.commit_pose:
             self._q_at_command = self._asset.data.joint_pos[:, self._joint_ids].clone()
         self._asset.set_joint_velocity_target(qd_cmd, joint_ids=self._joint_ids)
-        if self.cfg.commit_pose or not self.cfg.match_dll_velocity:
+        if not self.cfg.match_dll_velocity:
             return
         # PhysX advances the joint angle with the velocity already on the joint.
         # The drive target is applied as that step's final velocity, so the
         # angle would otherwise move at the previous command. Rewriting the
         # velocity on every physics substep keeps that interval at the command.
+        # commit_pose still runs this write. The post-step overwrite remains
+        # the correction when the drive does not hit q + qd_cmd*dt exactly.
         qd = self._asset.data.joint_vel
         qd[:, self._joint_ids] = qd_cmd
         view = self._asset.root_physx_view

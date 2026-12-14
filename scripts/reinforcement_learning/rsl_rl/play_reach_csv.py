@@ -523,10 +523,8 @@ def _apply_khu_tasks(base_env: ManagerBasedRLEnv) -> None:
     )
 
 
-def _write_khu_time_compare(export_csv_dir: str) -> None:
-    if _KHU_CACHE is None:
-        return
-    duration = _KHU_CACHE[2]
+def _write_duration_compare(export_csv_dir: str, duration: np.ndarray) -> None:
+    """Pair each episode arrival with one c-spline duration, indexed by env."""
     episode_path = os.path.join(export_csv_dir, "episode_reach.csv")
     rows = list(csv.DictReader(open(episode_path, newline="", encoding="utf-8")))
     by_env = {int(row["env_idx"]): row for row in rows}
@@ -566,6 +564,26 @@ def _write_khu_time_compare(export_csv_dir: str) -> None:
             flush=True,
         )
     print(f"[INFO] Paired times: {out_path}", flush=True)
+
+
+def _write_khu_time_compare(export_csv_dir: str) -> None:
+    if _KHU_CACHE is None:
+        return
+    _write_duration_compare(export_csv_dir, _KHU_CACHE[2])
+
+
+def _write_scaled_task_compare(export_csv_dir: str) -> None:
+    """Compare learning arrival with the Case_7 section-scaled motion time.
+
+    The task CSV still holds the unscaled cubic used to place the start and the
+    goal. The comparison duration is ``case7_scaled_motion_time_s.npy``.
+    """
+    if not args_cli.task_traj_dir:
+        return
+    path = os.path.join(args_cli.task_traj_dir, "case7_scaled_motion_time_s.npy")
+    if not os.path.isfile(path):
+        return
+    _write_duration_compare(export_csv_dir, np.load(path))
 
 
 def _write_hard_pass_counts(export_csv_dir: str, hist: torch.Tensor) -> None:
@@ -1178,6 +1196,8 @@ def _run_one_shot_eval(
     print(f"[INFO] Aggregate CSV: {summary_path}")
     if args_cli.khu_zip:
         _write_khu_time_compare(export_csv_dir)
+    else:
+        _write_scaled_task_compare(export_csv_dir)
 
     return {
         "seed": eval_seed,

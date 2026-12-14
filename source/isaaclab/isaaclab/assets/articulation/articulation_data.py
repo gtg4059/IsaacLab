@@ -1799,7 +1799,7 @@ class ArticulationData:
         flat_stored = stored.reshape(n, -1)
         flat_predicted = predicted.reshape(n, -1)
         flat = flat_stored.clone()
-        flat[over] = flat_predicted[over]
+        flat[over] = flat_predicted[over].to(dtype=flat.dtype)
         self._store_cri_output_buffers(flat.reshape_as(stored))
         if isinstance(self._cri_filter_qd_cmd, torch.Tensor) and self._cri_filter_qd_cmd.shape == qd_new.shape:
             self._cri_filter_qd_cmd.copy_(qd_new.to(dtype=self._cri_filter_qd_cmd.dtype))
