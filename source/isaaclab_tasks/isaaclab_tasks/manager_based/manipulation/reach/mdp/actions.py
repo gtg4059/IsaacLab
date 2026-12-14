@@ -142,6 +142,10 @@ class JointVelocityCriFilterAction(JointVelocityAction):
         cri_pre, delta, qd_cmd = self._asset.data.apply_cri_filter(qd_rl)
         if enabled and bool(self.cfg.hard_scale_check):
             cri_pre, qd_cmd = self._asset.data.recheck_hard_scaled_cri(qd_cmd, limit=float(self.cfg.cri_limit))
+        else:
+            self._asset.data._write_hard_scaled_rows(
+                torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+            )
         self._qd_cmd.copy_(qd_rl if not enabled else qd_cmd)
         self._last_cbf_alpha = float(self._asset.data.cri_filter_cbf_alpha)
         self._last_approach_limit = float(self._asset.data.cri_filter_approach_limit)
@@ -399,10 +403,11 @@ class JointVelocityCriFilterActionCfg(JointVelocityActionCfg):
     """If True, slide on the force/pressure intersection every tick. If False, command ``qd_RL``."""
 
     hard_scale_check: bool = False
-    """Play only. A prediction at or above ``cri_limit`` is recomputed at 10% speed.
+    """Recompute a prediction at or above ``cri_limit`` at 10% speed.
 
-    Training leaves this false, so a prediction above 0.96 stays in the
-    observation and is not replaced by the decelerated command.
+    CRI-F training sets this true. The cut runs only while the filter is on,
+    and only on a certificate the QP left at or above 0.96. That command is
+    what the arm executes, and its CRI replaces the stored prediction.
     """
 
     match_dll_velocity: bool = False
@@ -470,6 +475,10 @@ class JointPositionCriFilterAction(RelativeJointPositionAction):
         cri_pre, delta, qd_cmd = self._asset.data.apply_cri_filter(qd_nom)
         if enabled and bool(self.cfg.hard_scale_check):
             cri_pre, qd_cmd = self._asset.data.recheck_hard_scaled_cri(qd_cmd, limit=float(self.cfg.cri_limit))
+        else:
+            self._asset.data._write_hard_scaled_rows(
+                torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+            )
         qd_out = qd_nom if not enabled else qd_cmd
         q = self._asset.data.joint_pos[:, self._joint_ids]
         self._q_cmd.copy_(q + qd_out * dt)
@@ -568,4 +577,8 @@ class JointPositionCriFilterActionCfg(RelativeJointPositionActionCfg):
     """If True, send the h(x) projection. If False, integrate ``q + Δq``."""
 
     hard_scale_check: bool = False
-    """Play only. A prediction at or above ``cri_limit`` is recomputed at 10% speed."""
+    """Recompute a prediction at or above ``cri_limit`` at 10% speed.
+
+    The cut runs only while the filter is on, and only on a certificate the
+    QP left at or above 0.96.
+    """

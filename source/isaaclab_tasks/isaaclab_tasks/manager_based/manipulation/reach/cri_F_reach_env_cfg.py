@@ -15,15 +15,16 @@ the sent command at 0.96 and the pose-tracking penalties go to 0. The OVF term
 still reads the unfiltered command, so a raw peak above 1.2 keeps paying. The
 sent command is a shortened QP step along the approach gradient. A step that
 is still over 0.96 is multiplied once by that step's approach-gradient scale.
-The stored CRI is the prediction ``CRI(q + qd_cmd * dt, qd_cmd)``. The
-observation is that prediction from the previous step. The current joint state
-is the same prediction, so it is not scored again, and
-``Episode_CRI_Filter/filtered_ovf`` stays 0. A predicted CRI above 0.96 is
-stored as-is during training: the command is not scaled, and that value is the
-next observation. Rewind waits until the prediction exceeds 1.99. Play, and
-only play, multiplies such a command by 0.1 and stores
-``CRI(q + qd_scaled * dt, qd_scaled)``. The episode keeps its goal. Play
-records the attempt that starts at a 1.99 rewind.
+A prediction that is still at or above 0.96 is then sent at 10% speed, in
+training and in play. That cut keeps the sent certificate off the OVF line.
+From the same step, ``action_rate`` is 0 and each 10% step pays weight −1.
+The stored CRI is ``CRI(q + qd_cmd * dt, qd_cmd)`` of the command that was
+sent. The observation is that prediction from the previous step. The current
+joint state is the same prediction, so it is not scored again, and
+``Episode_CRI_Filter/filtered_ovf`` stays 0. Rewind waits until the prediction
+exceeds 1.99.
+The episode keeps its goal. Play records the attempt that starts at a 1.99
+rewind.
 
 The arm action calls ``run_cri_filter`` so the CRI observation stays
 :func:`mdp.cri_filter_pre`. ``filter_enabled`` is False until the curriculum
@@ -245,7 +246,10 @@ class CRIFRewardsCfg:
         params={"threshold": 1.2},
     )
     termination_penalty = RewTerm(func=mdp.is_terminated, weight=0.0)
+    # −0.1 until _FILTER_ON_STEP, then 0.
     action_rate = RewTerm(func=mdp.action_rate_l2_clamped, weight=-0.1)
+    # 0 until _FILTER_ON_STEP, then −1. y = 1 only on a 10% step.
+    hard_scale_penalty = RewTerm(func=mdp.hard_scale_penalty, weight=0.0)
     dof_acc_l2 = RewTerm(func=mdp.joint_acc_l2, weight=-1.0e-7)
     # 0 until iteration 6000, then −2, then −4 when the filter turns on.
     is_alive = RewTerm(
@@ -347,7 +351,8 @@ class CRIFCurriculumCfg:
 
     A reach ends the episode and pays 600 for the whole run. The target is not
     redrawn inside the episode. The filter turns on at ``_FILTER_ON_STEP``, and
-    the pose-tracking penalties go to 0. ``is_alive`` is 0, then −2, then −4.
+    the pose-tracking penalties go to 0. ``action_rate`` goes to 0, and a 10%
+    step pays −1. ``is_alive`` is 0, then −2, then −4.
     """
 
     ovf_rewind_bonus_weight = CurrTerm(
@@ -399,6 +404,31 @@ class CRIFCurriculumCfg:
             },
         },
     )
+    action_rate_weight = CurrTerm(
+        func=mdp.modify_term_cfg,
+        params={
+            "address": "rewards.action_rate.weight",
+            "modify_fn": mdp.reward_weight_step_by_step,
+            "modify_params": {
+                "switch_step": _FILTER_ON_STEP,
+                "initial_weight": -0.1,
+                "final_weight": 0.0,
+            },
+        },
+    )
+    # −1 on a step the 0.1 scale actually sent. Same step as the filter.
+    hard_scale_penalty_weight = CurrTerm(
+        func=mdp.modify_term_cfg,
+        params={
+            "address": "rewards.hard_scale_penalty.weight",
+            "modify_fn": mdp.reward_weight_step_by_step,
+            "modify_params": {
+                "switch_step": _FILTER_ON_STEP,
+                "initial_weight": 0.0,
+                "final_weight": -1.0,
+            },
+        },
+    )
     # −2 from iteration 6000, then −4 when the filter turns on.
     is_alive_weight = CurrTerm(
         func=mdp.modify_term_cfg,
@@ -420,8 +450,9 @@ def apply_cri_f(cfg, *, joint_names: list[str], ee_body: str, arm_links: list[st
     """Solve the CRI-level QP on every force and pressure row.
 
     ``filter_enabled`` stays false so training sends the policy velocity until
-    the curriculum turns the filter on. ``ee_body`` and ``arm_links`` replace
-    the observation and reach-resample defaults for this robot.
+    the curriculum turns the filter on. Once that flag is on, a certificate
+    still at or above 0.96 is sent at 10% speed. ``ee_body`` and ``arm_links``
+    replace the observation and reach-resample defaults for this robot.
     """
     cfg.actions.arm_action = mdp.JointVelocityCriFilterActionCfg(
         asset_name="robot",
@@ -435,6 +466,7 @@ def apply_cri_f(cfg, *, joint_names: list[str], ee_body: str, arm_links: list[st
         strong_cri=0.92,
         strong_target=0.0095,
         filter_enabled=False,
+        hard_scale_check=True,
     )
     cfg.observations.policy.ee_pose_error.params["asset_cfg"].body_names = [ee_body]
     cfg.observations.policy.link_lin_vel.params["asset_cfg"].body_names = list(arm_links)
@@ -447,8 +479,8 @@ def apply_cri_f_play(cfg) -> None:
     """Play: filter from the first step, end on the first reach, rewind above 1.99.
 
     A prediction at or above 0.96 is sent at 10% speed and its CRI is computed
-    again. Training does not take that branch. A reach still ends the episode
-    and pays 600, and the target is not redrawn.
+    again. Training takes that branch once the filter is on. A reach still ends
+    the episode and pays 600, and the target is not redrawn.
     """
     cfg.actions.arm_action.filter_enabled = True
     cfg.actions.arm_action.hard_scale_check = True

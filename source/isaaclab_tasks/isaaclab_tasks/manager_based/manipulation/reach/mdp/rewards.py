@@ -935,6 +935,24 @@ def ovf_rewind_bonus(env: ManagerBasedRLEnv, threshold: float = 1.2) -> torch.Te
     return torch.where(crossed, excess, torch.zeros_like(cri))
 
 
+def hard_scale_penalty(env: ManagerBasedRLEnv) -> torch.Tensor:
+    """1 on a step whose sent command was multiplied by 0.1, else 0.
+
+    The reward manager applies ``weight * dt``. Weight −1 charges one such
+    step ``-dt``. A step that already ended pays 0.
+    """
+    n = env.num_envs
+    asset: Articulation = env.scene["robot"]
+    flag = getattr(asset.data, "_hard_scaled_rows", None)
+    if not isinstance(flag, torch.Tensor) or flag.shape[0] != n:
+        return torch.zeros(n, device=asset.device)
+    hit = flag.to(device=asset.device, dtype=torch.bool)
+    reset_buf = getattr(env, "reset_buf", None)
+    if reset_buf is not None:
+        hit = hit & ~reset_buf.to(device=asset.device)
+    return hit.to(dtype=torch.float32)
+
+
 class clean_attempt_time_bonus(ManagerTermBase):
     """Pay back rewound attempts' ``is_alive`` only when the episode reaches.
 

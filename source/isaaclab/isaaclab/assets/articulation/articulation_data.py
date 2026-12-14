@@ -1780,14 +1780,16 @@ class ArticulationData:
         """Recompute the certificate after removing 90% of a command at or above ``limit``.
 
         ``scale`` 0.1 is that deceleration. Rows under ``limit`` keep their command
-        and the certificate already stored. Training does not call this. Play does,
-        and the returned command is what the arm executes.
+        and the certificate already stored. The returned command is what the arm
+        executes. CRI-F calls this, in training and in play, when the filter is
+        on and this certificate is still at or above the limit.
         """
+        n = int(qd_cmd.shape[0])
+        self._write_hard_scaled_rows(torch.zeros(n, dtype=torch.bool, device=qd_cmd.device))
         stored = self._CRI_float.data
         q_in = self._cri_filter_q
         if not isinstance(stored, torch.Tensor) or not isinstance(q_in, torch.Tensor):
             return stored, qd_cmd
-        n = int(qd_cmd.shape[0])
         over = self._cri_row_peak(stored, n) >= float(limit)
         if not bool(over.any()):
             return stored, qd_cmd
@@ -1804,7 +1806,17 @@ class ArticulationData:
         if isinstance(self._cri_filter_qd_cmd, torch.Tensor) and self._cri_filter_qd_cmd.shape == qd_new.shape:
             self._cri_filter_qd_cmd.copy_(qd_new.to(dtype=self._cri_filter_qd_cmd.dtype))
         self._CRI.timestamp = self._sim_timestamp
+        self._write_hard_scaled_rows(over)
         return self._CRI_float.data, qd_new
+
+    def _write_hard_scaled_rows(self, mask: torch.Tensor) -> None:
+        """Record rows whose sent command was multiplied by the 0.1 scale."""
+        mark = mask.detach().to(dtype=torch.bool).reshape(-1)
+        stored = getattr(self, "_hard_scaled_rows", None)
+        if not isinstance(stored, torch.Tensor) or stored.shape != mark.shape or stored.device != mark.device:
+            self._hard_scaled_rows = mark.clone()
+        else:
+            self._hard_scaled_rows.copy_(mark)
 
     def _cri_row_peak(self, cri: torch.Tensor, n_rows: int) -> torch.Tensor:
         flat = cri.reshape(n_rows, -1) if cri.shape[0] == n_rows else cri.reshape(-1, cri.shape[-1])
