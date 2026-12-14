@@ -71,7 +71,7 @@ def _mark_filtered_cri_over(env, over: torch.Tensor, peak: torch.Tensor) -> None
 
 
 def _filtered_ovf_mean(excess_sum: torch.Tensor, count: torch.Tensor) -> torch.Tensor:
-    """Mean per-step excess on envs where the filter actually ran."""
+    """Mean per-step excess. The sum is never filled, so the log stays 0."""
     active = count > 0
     if not bool(active.any()):
         return excess_sum.new_zeros(())
@@ -141,7 +141,11 @@ class JointVelocityCriFilterAction(JointVelocityAction):
             qd_rl = qd_rl.clamp(-self._speed_limit, self._speed_limit)
         cri_pre, delta, qd_cmd = self._asset.data.apply_cri_filter(qd_rl)
         if enabled and bool(self.cfg.hard_scale_check):
-            cri_pre, qd_cmd = self._asset.data.recheck_hard_scaled_cri(qd_cmd, limit=float(self.cfg.cri_limit))
+            cri_pre, qd_cmd = self._asset.data.recheck_hard_scaled_cri(
+                qd_cmd,
+                limit=float(self.cfg.cri_limit),
+                recompute=bool(self.cfg.hard_scale_recompute),
+            )
         else:
             self._asset.data._write_hard_scaled_rows(
                 torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
@@ -355,8 +359,7 @@ class JointVelocityCriFilterAction(JointVelocityAction):
             "Episode_CRI_Filter/solves_per_step": torch.tensor(
                 float(self._asset.data.cri_filter_solves_per_step), device=self.device, dtype=torch.float32
             ),
-            # The arrived joint state is not scored, so this stays 0.
-            # Pre-filter overflow stays in ovf_rewind_bonus.
+            # Disabled. The sum is never filled, so this stays 0.
             "Episode_CRI_Filter/filtered_ovf": _filtered_ovf_mean(
                 self._ep_filtered_ovf_sum[env_ids], self._ep_filtered_count[env_ids]
             ),
@@ -403,11 +406,19 @@ class JointVelocityCriFilterActionCfg(JointVelocityActionCfg):
     """If True, slide on the force/pressure intersection every tick. If False, command ``qd_RL``."""
 
     hard_scale_check: bool = False
-    """Recompute a prediction at or above ``cri_limit`` at 10% speed.
+    """Send a prediction at or above ``cri_limit`` at 10% speed.
 
     CRI-F training sets this true. The cut runs only while the filter is on,
     and only on a certificate the QP left at or above 0.96. That command is
-    what the arm executes, and its CRI replaces the stored prediction.
+    what the arm executes. The stored DLL certificate is left as written
+    unless ``hard_scale_recompute`` is set.
+    """
+
+    hard_scale_recompute: bool = False
+    """Evaluation only. Recompute CRI after the 10% cut.
+
+    Training leaves this false, so a slowed row does not call
+    ``RunSolver_CUDA_CRI_AtMotionState``.
     """
 
     match_dll_velocity: bool = False
@@ -474,7 +485,11 @@ class JointPositionCriFilterAction(RelativeJointPositionAction):
         enabled = bool(self.cfg.filter_enabled)
         cri_pre, delta, qd_cmd = self._asset.data.apply_cri_filter(qd_nom)
         if enabled and bool(self.cfg.hard_scale_check):
-            cri_pre, qd_cmd = self._asset.data.recheck_hard_scaled_cri(qd_cmd, limit=float(self.cfg.cri_limit))
+            cri_pre, qd_cmd = self._asset.data.recheck_hard_scaled_cri(
+                qd_cmd,
+                limit=float(self.cfg.cri_limit),
+                recompute=bool(self.cfg.hard_scale_recompute),
+            )
         else:
             self._asset.data._write_hard_scaled_rows(
                 torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
@@ -530,7 +545,7 @@ class JointPositionCriFilterAction(RelativeJointPositionAction):
             "Episode_CRI_Filter/solves_per_step": torch.tensor(
                 float(self._asset.data.cri_filter_solves_per_step), device=self.device, dtype=torch.float32
             ),
-            # The arrived joint state is not scored, so this stays 0.
+            # Disabled. The sum is never filled, so this stays 0.
             "Episode_CRI_Filter/filtered_ovf": _filtered_ovf_mean(
                 self._ep_filtered_ovf_sum[env_ids], self._ep_filtered_count[env_ids]
             ),
@@ -577,8 +592,12 @@ class JointPositionCriFilterActionCfg(RelativeJointPositionActionCfg):
     """If True, send the h(x) projection. If False, integrate ``q + Δq``."""
 
     hard_scale_check: bool = False
-    """Recompute a prediction at or above ``cri_limit`` at 10% speed.
+    """Send a prediction at or above ``cri_limit`` at 10% speed.
 
     The cut runs only while the filter is on, and only on a certificate the
-    QP left at or above 0.96.
+    QP left at or above 0.96. The stored DLL certificate is left as written
+    unless ``hard_scale_recompute`` is set.
     """
+
+    hard_scale_recompute: bool = False
+    """Evaluation only. Recompute CRI after the 10% cut."""

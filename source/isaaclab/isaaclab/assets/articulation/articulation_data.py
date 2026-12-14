@@ -1775,39 +1775,47 @@ class ArticulationData:
         return self.solver.RunSolver_CUDA_CRI_AtMotionState(q_in, self._cri_dll_qd(qd))
 
     def recheck_hard_scaled_cri(
-        self, qd_cmd: torch.Tensor, scale: float = 0.1, limit: float = 0.96
+        self,
+        qd_cmd: torch.Tensor,
+        scale: float = 0.1,
+        limit: float = 0.96,
+        recompute: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Recompute the certificate after removing 90% of a command at or above ``limit``.
+        """Send a command at or above ``limit`` at ``scale`` speed.
 
-        ``scale`` 0.1 is that deceleration. Rows under ``limit`` keep their command
-        and the certificate already stored. The returned command is what the arm
-        executes. CRI-F calls this, in training and in play, when the filter is
-        on and this certificate is still at or above the limit.
+        ``scale`` 0.1 is that deceleration. Rows under ``limit`` keep their command.
+        Training leaves ``recompute`` false, so the stored certificate stays the
+        one ``run_cri_filter`` wrote and ``RunSolver_CUDA_CRI_AtMotionState`` is
+        not called. Evaluation sets ``recompute`` and replaces that certificate
+        with ``CRI(q + qd_scaled * dt, qd_scaled)`` on the slowed rows.
         """
         n = int(qd_cmd.shape[0])
         self._write_hard_scaled_rows(torch.zeros(n, dtype=torch.bool, device=qd_cmd.device))
         stored = self._CRI_float.data
-        q_in = self._cri_filter_q
-        if not isinstance(stored, torch.Tensor) or not isinstance(q_in, torch.Tensor):
+        if not isinstance(stored, torch.Tensor):
             return stored, qd_cmd
         over = self._cri_row_peak(stored, n) >= float(limit)
         if not bool(over.any()):
             return stored, qd_cmd
         qd_new = qd_cmd.clone()
         qd_new[over] = qd_cmd[over] * float(scale)
-        predicted = self._forward_command_cri(self._pose_after_command(q_in, qd_new), qd_new)
-        if not isinstance(predicted, torch.Tensor):
-            return stored, qd_cmd
-        flat_stored = stored.reshape(n, -1)
-        flat_predicted = predicted.reshape(n, -1)
-        flat = flat_stored.clone()
-        flat[over] = flat_predicted[over].to(dtype=flat.dtype)
-        self._store_cri_output_buffers(flat.reshape_as(stored))
+        if recompute:
+            q_in = self._cri_filter_q
+            predicted = None
+            if isinstance(q_in, torch.Tensor):
+                predicted = self._forward_command_cri(self._pose_after_command(q_in, qd_new), qd_new)
+            if isinstance(predicted, torch.Tensor):
+                flat_stored = stored.reshape(n, -1)
+                flat_predicted = predicted.reshape(n, -1)
+                flat = flat_stored.clone()
+                flat[over] = flat_predicted[over].to(dtype=flat.dtype)
+                self._store_cri_output_buffers(flat.reshape_as(stored))
+                stored = self._CRI_float.data
+                self._CRI.timestamp = self._sim_timestamp
         if isinstance(self._cri_filter_qd_cmd, torch.Tensor) and self._cri_filter_qd_cmd.shape == qd_new.shape:
             self._cri_filter_qd_cmd.copy_(qd_new.to(dtype=self._cri_filter_qd_cmd.dtype))
-        self._CRI.timestamp = self._sim_timestamp
         self._write_hard_scaled_rows(over)
-        return self._CRI_float.data, qd_new
+        return stored, qd_new
 
     def _write_hard_scaled_rows(self, mask: torch.Tensor) -> None:
         """Record rows whose sent command was multiplied by the 0.1 scale."""

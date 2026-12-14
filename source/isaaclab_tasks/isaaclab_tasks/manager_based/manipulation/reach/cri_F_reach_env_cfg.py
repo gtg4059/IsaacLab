@@ -16,11 +16,13 @@ still reads the unfiltered command, so a raw peak above 1.2 keeps paying. The
 sent command is a shortened QP step along the approach gradient. A step that
 is still over 0.96 is multiplied once by that step's approach-gradient scale.
 A prediction that is still at or above 0.96 is then sent at 10% speed, in
-training and in play. That cut keeps the sent certificate off the OVF line.
+training and in play. Training keeps the DLL certificate. Play replaces it
+with ``CRI(q + qd_scaled * dt, qd_scaled)``.
 From the same step, ``action_rate`` is 0 and each 10% step pays weight −1.
-The stored CRI is ``CRI(q + qd_cmd * dt, qd_cmd)`` of the command that was
-sent. The observation is that prediction from the previous step. The current
-joint state is the same prediction, so it is not scored again, and
+The stored CRI in training is the DLL certificate from ``run_cri_filter``.
+A 10% step does not replace it. Play does, with the slowed command. The
+observation is that prediction from the previous step. The current
+joint state is the same prediction, so it does not rewind again.
 ``Episode_CRI_Filter/filtered_ovf`` stays 0. Rewind waits until the prediction
 exceeds 1.99.
 The episode keeps its goal. Play records the attempt that starts at a 1.99
@@ -425,7 +427,7 @@ class CRIFCurriculumCfg:
             "modify_params": {
                 "switch_step": _FILTER_ON_STEP,
                 "initial_weight": 0.0,
-                "final_weight": -1.0,
+                "final_weight": -10.0,
             },
         },
     )
@@ -478,12 +480,13 @@ def apply_cri_f(cfg, *, joint_names: list[str], ee_body: str, arm_links: list[st
 def apply_cri_f_play(cfg) -> None:
     """Play: filter from the first step, end on the first reach, rewind above 1.99.
 
-    A prediction at or above 0.96 is sent at 10% speed and its CRI is computed
-    again. Training takes that branch once the filter is on. A reach still ends
+    A prediction at or above 0.96 is sent at 10% speed, and play recomputes its
+    CRI. Training scales the speed and does not recompute. A reach still ends
     the episode and pays 600, and the target is not redrawn.
     """
     cfg.actions.arm_action.filter_enabled = True
     cfg.actions.arm_action.hard_scale_check = True
+    cfg.actions.arm_action.hard_scale_recompute = True
     cfg.terminations.reach_success.params["enabled"] = True
     cfg.events.resample_ee_pose_on_reach.params["enabled"] = False
     if cfg.curriculum is not None:
