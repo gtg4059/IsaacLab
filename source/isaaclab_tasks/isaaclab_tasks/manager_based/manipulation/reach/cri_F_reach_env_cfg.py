@@ -10,22 +10,23 @@ that episode. The next target is the one drawn for the following episode.
 ``is_alive`` is 0 until iteration 6000, then −2, and −4 once the filter is on.
 
 Until ``48 * 8000`` the sent command is the policy velocity, and a raw CRI
-above 1.2 pays :func:`mdp.ovf_rewind_bonus`. After that step the filter holds
+above 1.06 pays :func:`mdp.ovf_rewind_bonus`. After that step the filter holds
 the sent command at 0.96 and the pose-tracking penalties go to 0. The OVF term
-still reads the unfiltered command, so a raw peak above 1.2 keeps paying. The
+still reads the unfiltered command, so a raw peak above 1.06 keeps paying. The
 sent command is a shortened QP step along the approach gradient. A step that
 is still over 0.96 is multiplied once by that step's approach-gradient scale.
-A prediction that is still at or above 0.96 is then sent at 10% speed, in
-training and in play. Training keeps the DLL certificate. Play replaces it
-with ``CRI(q + qd_scaled * dt, qd_scaled)``.
+A prediction that is still at or above 0.96 is sent at 10% speed in training,
+without another forward. Play forwards 0.12 speed once and sends it only when
+that forward is at or under 0.96. Play replaces the certificate with
+``CRI(q + qd_scaled * dt, qd_scaled)``.
 From the same step, ``action_rate`` is 0 and each 10% step pays weight −1.
 The stored CRI in training is the DLL certificate from ``run_cri_filter``.
 A 10% step does not replace it. Play does, with the slowed command. The
 observation is that prediction from the previous step. The current
 joint state is the same prediction, so it does not rewind again.
 ``Episode_CRI_Filter/filtered_ovf`` stays 0. Rewind waits until the prediction
-exceeds 1.99.
-The episode keeps its goal. Play records the attempt that starts at a 1.99
+exceeds 1.3.
+The episode keeps its goal. Play records the attempt that starts at a 1.3
 rewind.
 
 The arm action calls ``run_cri_filter`` so the CRI observation stays
@@ -239,13 +240,13 @@ class CRIFRewardsCfg:
         weight=-0.1,
         params={"asset_cfg": SceneEntityCfg("robot", body_names="ee_link"), "command_name": "ee_pose"},
     )
-    # Soft line at 1.2 on the raw CRI of the policy command. y = 0 at or below it.
-    # Above it, y = max raw CRI - 1.2. Weight is -0.02 until _ONE_SHOT_UNTIL, then -10.
-    # Crossing 1.99 rewinds the arm and does not end the episode.
+    # Soft line at 1.06 on the raw CRI of the policy command. y = 0 at or below it.
+    # Above it, y = max raw CRI - 1.06. Weight is -0.02 until _ONE_SHOT_UNTIL, then -10.
+    # Crossing 1.2 rewinds the arm and does not end the episode.
     ovf_rewind_bonus = RewTerm(
         func=mdp.ovf_rewind_bonus,
         weight=-0.02,
-        params={"threshold": 1.2},
+        params={"threshold": 1.06},
     )
     termination_penalty = RewTerm(func=mdp.is_terminated, weight=0.0)
     # −0.1 until _FILTER_ON_STEP, then 0.
@@ -291,7 +292,7 @@ class CRIFTerminationsCfg:
     # Not an episode end. rewind_on_cri reads this threshold.
     OVF = DoneTerm(
         func=mdp.cri_boundary_continue,
-        params={"threshold": 1.99},
+        params={"threshold": 1.2},
     )
 
 
@@ -320,7 +321,7 @@ class CRIFEventCfg:
                 "wrist_2_joint": (0.0, 0.0),
                 "wrist_3_joint": (0.0, 0.0),
             },
-            # A timeout is a new episode, so it draws a new arm. A 1.99 rewind
+            # A timeout is a new episode, so it draws a new arm. A 1.3 rewind
             # restores this episode's spawn and does not run this event.
             "keep_failed_spawn": False,
         },
@@ -473,16 +474,17 @@ def apply_cri_f(cfg, *, joint_names: list[str], ee_body: str, arm_links: list[st
     cfg.observations.policy.ee_pose_error.params["asset_cfg"].body_names = [ee_body]
     cfg.observations.policy.link_lin_vel.params["asset_cfg"].body_names = list(arm_links)
     cfg.events.resample_ee_pose_on_reach.params["asset_cfg"].body_names = [ee_body]
-    # A timeout is a new episode, so it draws a new arm. A 1.99 rewind does not.
+    # A timeout is a new episode, so it draws a new arm. A 1.3 rewind does not.
     cfg.events.reset_robot_joints.params["keep_failed_spawn"] = False
 
 
 def apply_cri_f_play(cfg) -> None:
-    """Play: filter from the first step, end on the first reach, rewind above 1.99.
+    """Play: filter from the first step, end on the first reach, rewind above 1.3.
 
-    A prediction at or above 0.96 is sent at 10% speed, and play recomputes its
-    CRI. Training scales the speed and does not recompute. A reach still ends
-    the episode and pays 600, and the target is not redrawn.
+    A prediction at or above 0.96 is forwarded once at 0.12 speed. Play sends
+    that command only when the forward is at or under 0.96, and otherwise
+    forwards 0.1 speed. Training still sends 0.1 and does not recompute. A
+    reach still ends the episode and pays 600, and the target is not redrawn.
     """
     cfg.actions.arm_action.filter_enabled = True
     cfg.actions.arm_action.hard_scale_check = True
@@ -493,7 +495,7 @@ def apply_cri_f_play(cfg) -> None:
         cfg.curriculum.cri_filter_enabled = None
     if hasattr(cfg.events, "rewind_on_cri"):
         cfg.events.rewind_on_cri.params["enabled"] = True
-    # A timeout does not restore the attempt's spawn. The 1.99 event does.
+    # A timeout does not restore the attempt's spawn. The 1.3 event does.
     cfg.events.reset_robot_joints.params["keep_failed_spawn"] = False
 
 

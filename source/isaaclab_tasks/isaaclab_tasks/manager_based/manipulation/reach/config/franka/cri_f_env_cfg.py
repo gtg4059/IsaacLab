@@ -77,7 +77,7 @@ class FrankaCRIFReachEnvCfg(CRIFReachEnvCfg):
 
 @configclass
 class FrankaCRIFReachEnvCfg_PLAY(FrankaCRIFReachEnvCfg):
-    """Franka play. One env, no observation noise, filter on, rewind above 1.99."""
+    """Franka play. One env, no observation noise, filter on, rewind above 1.3."""
 
     def __post_init__(self):
         super().__post_init__()

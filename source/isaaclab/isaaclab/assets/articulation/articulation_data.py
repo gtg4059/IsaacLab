@@ -1780,14 +1780,18 @@ class ArticulationData:
         scale: float = 0.1,
         limit: float = 0.96,
         recompute: bool = False,
+        keep_scale: float = 0.12,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Send a command at or above ``limit`` at ``scale`` speed.
+        """Decelerate a command whose certificate is at or above ``limit``.
 
-        ``scale`` 0.1 is that deceleration. Rows under ``limit`` keep their command.
-        Training leaves ``recompute`` false, so the stored certificate stays the
-        one ``run_cri_filter`` wrote and ``RunSolver_CUDA_CRI_AtMotionState`` is
-        not called. Evaluation sets ``recompute`` and replaces that certificate
-        with ``CRI(q + qd_scaled * dt, qd_scaled)`` on the slowed rows.
+        Training leaves ``recompute`` false and sends ``scale`` (0.1) without
+        another forward. Evaluation forwards ``keep_scale`` once at the next
+        pose. 0.12 is the largest probed step whose next-pose forward stayed at
+        or under 0.96 on at least 98% of the 18000 still-over commands.
+        The row is sent at ``keep_scale`` only when that forward is at or under
+        ``limit``. Otherwise ``scale`` is forwarded, and a row still over the
+        limit is sent at zero speed. A row sent at ``scale`` is the one the
+        0.1 penalty counts.
         """
         n = int(qd_cmd.shape[0])
         self._write_hard_scaled_rows(torch.zeros(n, dtype=torch.bool, device=qd_cmd.device))
@@ -1797,24 +1801,73 @@ class ArticulationData:
         over = self._cri_row_peak(stored, n) >= float(limit)
         if not bool(over.any()):
             return stored, qd_cmd
+        if not recompute:
+            qd_new = qd_cmd.clone()
+            qd_new[over] = qd_cmd[over] * float(scale)
+            if isinstance(self._cri_filter_qd_cmd, torch.Tensor) and self._cri_filter_qd_cmd.shape == qd_new.shape:
+                self._cri_filter_qd_cmd.copy_(qd_new.to(dtype=self._cri_filter_qd_cmd.dtype))
+            self._write_hard_scaled_rows(over)
+            return stored, qd_new
+
         qd_new = qd_cmd.clone()
-        qd_new[over] = qd_cmd[over] * float(scale)
-        if recompute:
-            q_in = self._cri_filter_q
-            predicted = None
-            if isinstance(q_in, torch.Tensor):
-                predicted = self._forward_command_cri(self._pose_after_command(q_in, qd_new), qd_new)
-            if isinstance(predicted, torch.Tensor):
-                flat_stored = stored.reshape(n, -1)
-                flat_predicted = predicted.reshape(n, -1)
-                flat = flat_stored.clone()
-                flat[over] = flat_predicted[over].to(dtype=flat.dtype)
-                self._store_cri_output_buffers(flat.reshape_as(stored))
-                stored = self._CRI_float.data
-                self._CRI.timestamp = self._sim_timestamp
+        q_in = self._cri_filter_q
+        keep_ok = torch.zeros(n, dtype=torch.bool, device=qd_cmd.device)
+        slow_ok = torch.zeros(n, dtype=torch.bool, device=qd_cmd.device)
+        stop = over.clone()
+        flat_stored = stored.reshape(n, -1)
+        flat = flat_stored.clone()
+        sweep = os.environ.get("SFD_CRI_KEEP_SWEEP", "")
+        scales = tuple(float(part) for part in sweep.split(",") if part.strip()) if sweep else (float(keep_scale),)
+        open_rows = over.clone()
+        if isinstance(q_in, torch.Tensor):
+            if not hasattr(self, "_keep98_scale_pass"):
+                self._keep98_scale_pass = {}
+            for keep in scales:
+                if not bool(open_rows.any()):
+                    break
+                qd_try = qd_cmd.clone()
+                qd_try[open_rows] = qd_cmd[open_rows] * keep
+                predicted = self._forward_command_cri(self._pose_after_command(q_in, qd_try), qd_try)
+                if not isinstance(predicted, torch.Tensor):
+                    break
+                ok = open_rows & (self._cri_row_peak(predicted, n) <= float(limit))
+                bucket = self._keep98_scale_pass.setdefault(keep, [0, 0])
+                bucket[0] += int(open_rows.sum().item())
+                bucket[1] += int(ok.sum().item())
+                if bool(ok.any()):
+                    qd_new[ok] = qd_try[ok]
+                    flat_keep = predicted.reshape(n, -1)
+                    flat[ok] = flat_keep[ok].to(dtype=flat.dtype)
+                    keep_ok = keep_ok | ok
+                    open_rows = open_rows & ~ok
+            stop = open_rows.clone()
+            if bool(open_rows.any()):
+                qd_slow = qd_cmd.clone()
+                qd_slow[open_rows] = qd_cmd[open_rows] * float(scale)
+                slowed = self._forward_command_cri(self._pose_after_command(q_in, qd_slow), qd_slow)
+                if isinstance(slowed, torch.Tensor):
+                    slow_ok = open_rows & (self._cri_row_peak(slowed, n) <= float(limit))
+                    stop = open_rows & ~slow_ok
+                    qd_new[slow_ok] = qd_slow[slow_ok]
+                    flat_slow = slowed.reshape(n, -1)
+                    flat[slow_ok] = flat_slow[slow_ok].to(dtype=flat.dtype)
+        qd_new[stop] = 0
+        flat[stop] = 0
+        self._store_cri_output_buffers(flat.reshape_as(stored))
+        stored = self._CRI_float.data
+        self._CRI.timestamp = self._sim_timestamp
         if isinstance(self._cri_filter_qd_cmd, torch.Tensor) and self._cri_filter_qd_cmd.shape == qd_new.shape:
             self._cri_filter_qd_cmd.copy_(qd_new.to(dtype=self._cri_filter_qd_cmd.dtype))
-        self._write_hard_scaled_rows(over)
+        self._write_hard_scaled_rows(slow_ok)
+        if not hasattr(self, "_keep98_over"):
+            self._keep98_over = 0
+            self._keep98_held = 0
+            self._keep98_tenth = 0
+            self._keep98_stop = 0
+        self._keep98_over += int(over.sum().item())
+        self._keep98_held += int(keep_ok.sum().item())
+        self._keep98_tenth += int(slow_ok.sum().item())
+        self._keep98_stop += int(stop.sum().item())
         return stored, qd_new
 
     def _write_hard_scaled_rows(self, mask: torch.Tensor) -> None:

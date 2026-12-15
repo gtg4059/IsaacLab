@@ -233,7 +233,7 @@ def rewind_arm_on_cri_limit(
     ``enabled`` is the curriculum toggle for the OVF threshold in
     ``terminations.OVF``. The filter's 0.96 certificate is not scored again
     on the arrived joint state, so that path does not rewind. A command the
-    filter left at or above 1.99 still returns the arm while this toggle is on.
+    filter left above ``terminations.OVF`` still returns the arm while this toggle is on.
     The episode is not reset.
     ``_ovf_rewind_count`` is logged as ``Metrics/reach/ovf_penalty``.
     """

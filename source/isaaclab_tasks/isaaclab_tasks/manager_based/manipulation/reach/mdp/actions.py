@@ -146,6 +146,8 @@ class JointVelocityCriFilterAction(JointVelocityAction):
                 limit=float(self.cfg.cri_limit),
                 recompute=bool(self.cfg.hard_scale_recompute),
             )
+            if bool(self.cfg.hard_scale_recompute):
+                delta = torch.linalg.norm((qd_cmd - qd_rl).reshape(qd_rl.shape[0], -1), dim=-1)
         else:
             self._asset.data._write_hard_scaled_rows(
                 torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
@@ -415,10 +417,10 @@ class JointVelocityCriFilterActionCfg(JointVelocityActionCfg):
     """
 
     hard_scale_recompute: bool = False
-    """Evaluation only. Recompute CRI after the 10% cut.
+    """Evaluation only. Forward 0.12 speed before the 10% cut.
 
-    Training leaves this false, so a slowed row does not call
-    ``RunSolver_CUDA_CRI_AtMotionState``.
+    A row at or above 0.96 is sent at 0.12 when that forward is at or under
+    0.96. Training leaves this false and sends 0.1 without that forward.
     """
 
     match_dll_velocity: bool = False

@@ -1173,6 +1173,28 @@ def _run_one_shot_eval(
         mean_success_latency_s=mean_lat_f,
         latency_stats=latency_stats,
     )
+    keep_over = int(getattr(base_env.scene["robot"].data, "_keep98_over", 0))
+    if keep_over:
+        keep_held = int(getattr(base_env.scene["robot"].data, "_keep98_held", 0))
+        keep_tenth = int(getattr(base_env.scene["robot"].data, "_keep98_tenth", 0))
+        keep_stop = int(getattr(base_env.scene["robot"].data, "_keep98_stop", 0))
+        print(
+            "[INFO] Keep scale: "
+            f"over={keep_over} held={keep_held} ({keep_held / keep_over:.6f}) "
+            f"sent_0.1={keep_tenth} stopped={keep_stop}",
+            flush=True,
+        )
+        scale_pass = getattr(base_env.scene["robot"].data, "_keep98_scale_pass", None)
+        if isinstance(scale_pass, dict) and scale_pass:
+            covered = 0
+            for keep in sorted(scale_pass, reverse=True):
+                tried, passed = scale_pass[keep]
+                covered += int(passed)
+                print(
+                    f"[INFO] Keep scale {keep:.2f}: newly={int(passed)}/{int(tried)} "
+                    f"cumulative={covered}/{keep_over} ({covered / keep_over:.6f})",
+                    flush=True,
+                )
     pct = csv_utils.reach_percent(total_reached_episodes, total_episodes)
     print(
         f"[INFO] seed={eval_seed}: reach rate {total_reached_episodes}/{total_episodes} ({pct:.2f}%). "
