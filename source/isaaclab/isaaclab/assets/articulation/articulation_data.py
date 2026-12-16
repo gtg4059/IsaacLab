@@ -1796,9 +1796,17 @@ class ArticulationData:
         n = int(qd_cmd.shape[0])
         self._write_hard_scaled_rows(torch.zeros(n, dtype=torch.bool, device=qd_cmd.device))
         stored = self._CRI_float.data
+        # Play replaces this buffer with the slowed command. The OVF rewind
+        # still reads the certificate from before that replacement.
+        self._remember_certificate_peak(stored, n, qd_cmd.device)
+        if isinstance(stored, torch.Tensor):
+            over = self._cri_row_peak(stored, n) >= float(limit)
+        else:
+            over = torch.zeros(n, dtype=torch.bool, device=qd_cmd.device)
+        # Rows whose filter certificate is still at or above the limit, before 0.12 or 0.1.
+        self._filter_still_over_rows = over.detach()
         if not isinstance(stored, torch.Tensor):
             return stored, qd_cmd
-        over = self._cri_row_peak(stored, n) >= float(limit)
         if not bool(over.any()):
             return stored, qd_cmd
         if not recompute:
@@ -1878,6 +1886,39 @@ class ArticulationData:
             self._hard_scaled_rows = mark.clone()
         else:
             self._hard_scaled_rows.copy_(mark)
+
+    def _remember_certificate_peak(self, stored: torch.Tensor | None, n: int, device: torch.device) -> None:
+        """Keep the filter certificate peak for the OVF rewind.
+
+        Play writes the slowed command's CRI over the certificate. The rewind
+        compares this peak with ``terminations.OVF``.
+        """
+        if isinstance(stored, torch.Tensor):
+            peak = self._cri_row_peak(stored, n).detach()
+        else:
+            peak = torch.zeros(n, device=device)
+        prev = getattr(self, "_cri_certificate_peak", None)
+        if not isinstance(prev, torch.Tensor) or prev.shape != peak.shape or prev.device != peak.device:
+            self._cri_certificate_peak = peak.clone()
+        else:
+            self._cri_certificate_peak.copy_(peak)
+
+    def cri_ovf_peak(self) -> torch.Tensor:
+        """Peak CRI compared with ``terminations.OVF``.
+
+        The larger of the stored CRI and the certificate saved before a play
+        scale. Shape is (num_instances,).
+        """
+        n = self._root_physx_view.count
+        live = self.CRI
+        if isinstance(live, torch.Tensor):
+            peak = self._cri_row_peak(live, n)
+        else:
+            peak = torch.zeros(n, device=self.device)
+        cert = getattr(self, "_cri_certificate_peak", None)
+        if isinstance(cert, torch.Tensor) and cert.reshape(-1).shape[0] == n:
+            peak = torch.maximum(peak, cert.reshape(-1).to(device=peak.device, dtype=peak.dtype))
+        return peak
 
     def _cri_row_peak(self, cri: torch.Tensor, n_rows: int) -> torch.Tensor:
         flat = cri.reshape(n_rows, -1) if cri.shape[0] == n_rows else cri.reshape(-1, cri.shape[-1])

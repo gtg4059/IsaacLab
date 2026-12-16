@@ -1024,8 +1024,9 @@ def _reach_success_this_step(env: ManagerBasedRLEnv) -> torch.Tensor:
 def _rewind_this_step(env: ManagerBasedRLEnv) -> torch.Tensor:
     """True where the arm will return to the spawn after this reward.
 
-    The OVF threshold applies only while ``rewind_on_cri`` is enabled. The
-    filter's 0.96 certificate is not scored again on the arrived joint state.
+    The OVF threshold applies only while ``rewind_on_cri`` is enabled.
+    Play keeps the filter certificate from before the slowed command, and
+    that peak is compared with the same threshold.
     """
     n = env.num_envs
     device = env.scene["robot"].device
@@ -1044,9 +1045,8 @@ def _rewind_this_step(env: ManagerBasedRLEnv) -> torch.Tensor:
             names = getattr(term, "active_terms", None)
             if term is not None and names is not None and "OVF" in names:
                 asset: Articulation = env.scene["robot"]
-                cri, _ = torch.max(asset.data.CRI, dim=1)
                 threshold = float(term.get_term_cfg("OVF").params["threshold"])
-                crossed = cri > threshold
+                crossed = asset.data.cri_ovf_peak() > threshold
         filtered = getattr(env, "_filtered_cri_over_limit", None)
         if isinstance(filtered, torch.Tensor) and filtered.shape[0] == n:
             crossed = crossed | filtered.to(device=device, dtype=torch.bool)

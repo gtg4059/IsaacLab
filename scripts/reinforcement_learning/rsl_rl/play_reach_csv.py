@@ -746,6 +746,78 @@ def _write_flat_speed_linearity(
     print(f"[INFO] Flat speed linearity CSV: {os.path.abspath(path)}", flush=True)
 
 
+def _write_hard_scale_counts(
+    export_csv_dir: str,
+    hits: torch.Tensor,
+    lengths: torch.Tensor,
+    q_trace: torch.Tensor | None,
+    stem: str = "hard_scale",
+    label: str = "hard_scale_penalty steps",
+    rank_by_rate: bool = False,
+    still_trace: torch.Tensor | None = None,
+    n_each: int = 2,
+) -> None:
+    """Per-env count of steps whose sent command was the 0.1 scale."""
+    hit_np = hits.detach().cpu().numpy()
+    len_np = lengths.detach().cpu().numpy()
+    rate_np = hit_np / np.maximum(len_np, 1.0)
+    path = os.path.join(export_csv_dir, f"{stem}_counts.csv")
+    with open(path, "w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        step_col = "hard_scale_steps" if stem == "hard_scale" else "still_over_steps"
+        writer.writerow(["env_idx", step_col, "attempt_steps", "step_share"])
+        for env_idx in range(hit_np.shape[0]):
+            writer.writerow([env_idx, int(hit_np[env_idx]), int(len_np[env_idx]), f"{float(rate_np[env_idx]):.6f}"])
+    score = -rate_np if rank_by_rate else -hit_np
+    order_most = np.argsort(score, kind="mergesort")
+    order_least = np.argsort(-score, kind="mergesort")
+    most = order_most[:n_each]
+    least = order_least[:n_each]
+    print(
+        f"[INFO] {label}: "
+        f"sum={int(hit_np.sum())} mean={float(hit_np.mean()):.3f} "
+        f"max={int(hit_np.max())} zero={(hit_np == 0).sum()}/{hit_np.shape[0]} "
+        f"most={[(int(i), int(hit_np[i]), f'{100.0 * float(rate_np[i]):.3f}%') for i in most]} "
+        f"least={[(int(i), int(hit_np[i]), f'{100.0 * float(rate_np[i]):.3f}%') for i in least]}",
+        flush=True,
+    )
+    print(f"[INFO] {stem} counts: {os.path.abspath(path)}", flush=True)
+    if q_trace is None:
+        return
+    chosen = np.concatenate([most, least])
+    maxlen = max(int(len_np[i]) for i in chosen)
+    packed = np.zeros((chosen.shape[0], maxlen, q_trace.shape[-1]), dtype=np.float32)
+    packed_len = np.zeros(chosen.shape[0], dtype=np.int32)
+    packed_still = None
+    for row, env_idx in enumerate(chosen.tolist()):
+        nstep = int(len_np[env_idx])
+        packed[row, :nstep] = q_trace[env_idx, :nstep].numpy()
+        packed_len[row] = nstep
+    if still_trace is not None:
+        packed_still = np.zeros((chosen.shape[0], maxlen), dtype=np.uint8)
+        for row, env_idx in enumerate(chosen.tolist()):
+            nstep = int(len_np[env_idx])
+            packed_still[row, :nstep] = still_trace[env_idx, :nstep].numpy()
+    trace_path = os.path.join(export_csv_dir, f"{stem}_extrema.npz")
+    payload = dict(
+        env_idx=chosen.astype(np.int32),
+        role=np.concatenate(
+            [
+                np.ones(most.shape[0], dtype=np.int32),
+                np.zeros(least.shape[0], dtype=np.int32),
+            ]
+        ),
+        q=packed,
+        length=packed_len,
+        hits=hit_np[chosen].astype(np.int32),
+        rate=rate_np[chosen].astype(np.float64),
+    )
+    if packed_still is not None:
+        payload["still"] = packed_still
+    np.savez(trace_path, **payload)
+    print(f"[INFO] hard_scale extrema traces: {os.path.abspath(trace_path)}", flush=True)
+
+
 def _write_filtered_over_limit(
     export_csv_dir: str,
     max_sent: torch.Tensor,
@@ -854,6 +926,12 @@ def _run_one_shot_eval(
     filter_delta_max: torch.Tensor | None = None
     filter_on_steps = 0
     filter_off_steps = 0
+    hard_scale_hits: torch.Tensor | None = None
+    filter_still_hits: torch.Tensor | None = None
+    hard_scale_len: torch.Tensor | None = None
+    q_trace: torch.Tensor | None = None
+    still_trace: torch.Tensor | None = None
+    q_arm_ids: list[int] | None = None
     # Index: 0=-1 still over, 1=already under, 2..5 = pass 1..4.
     hard_pass_hist: torch.Tensor | None = None
     still_over_traces: list[torch.Tensor] = []
@@ -928,6 +1006,17 @@ def _run_one_shot_eval(
                     last_lin_vel = torch.zeros(base_env.num_envs, device=base_env.device)
                     last_ang_vel = torch.zeros(base_env.num_envs, device=base_env.device)
                     last_cri = torch.zeros(base_env.num_envs, device=base_env.device)
+                    hard_scale_hits = torch.zeros(base_env.num_envs, device=base_env.device)
+                    filter_still_hits = torch.zeros(base_env.num_envs, device=base_env.device)
+                    hard_scale_len = torch.zeros(base_env.num_envs, device=base_env.device)
+                    if os.environ.get("SFD_HARD_SCALE_QTRACE") == "1":
+                        names = list(base_env.scene["robot"].joint_names)
+                        q_arm_ids = [names.index(name) for name in _KHU_ARM]
+                        horizon = int(base_env.max_episode_length) + 2
+                        q_trace = torch.zeros(
+                            base_env.num_envs, horizon, len(q_arm_ids), dtype=torch.float32
+                        )
+                        still_trace = torch.zeros(base_env.num_envs, horizon, dtype=torch.uint8)
 
                 assert (
                     attempt_active is not None
@@ -945,6 +1034,41 @@ def _run_one_shot_eval(
                 min_ang_err[live] = torch.minimum(min_ang_err[live], ang_err[live])
                 max_cri[live] = torch.maximum(max_cri[live], cri[live])
                 robot_data = base_env.scene["robot"].data
+                if hard_scale_hits is not None and hard_scale_len is not None:
+                    flag = getattr(robot_data, "_hard_scaled_rows", None)
+                    if isinstance(flag, torch.Tensor) and flag.reshape(-1).shape[0] == live.shape[0]:
+                        hard_scale_hits[live] += flag.reshape(-1).to(
+                            device=live.device, dtype=hard_scale_hits.dtype
+                        )[live]
+                    still = getattr(robot_data, "_filter_still_over_rows", None)
+                    if (
+                        filter_still_hits is not None
+                        and isinstance(still, torch.Tensor)
+                        and still.reshape(-1).shape[0] == live.shape[0]
+                    ):
+                        filter_still_hits[live] += still.reshape(-1).to(
+                            device=live.device, dtype=filter_still_hits.dtype
+                        )[live]
+                    if q_trace is not None and q_arm_ids is not None:
+                        ids = live.nonzero(as_tuple=False).view(-1)
+                        if ids.numel():
+                            slot = hard_scale_len[ids].to(dtype=torch.long)
+                            keep = slot < q_trace.shape[1]
+                            if bool(keep.any()):
+                                use = ids[keep]
+                                q_trace[use.cpu(), slot[keep].cpu()] = (
+                                    robot_data.joint_pos[use][:, q_arm_ids].detach().float().cpu()
+                                )
+                                if still_trace is not None:
+                                    mark = torch.zeros(use.shape[0], dtype=torch.uint8)
+                                    if isinstance(still, torch.Tensor):
+                                        mark = (
+                                            still.reshape(-1)[use]
+                                            .detach()
+                                            .to(device="cpu", dtype=torch.uint8)
+                                        )
+                                    still_trace[use.cpu(), slot[keep].cpu()] = mark
+                    hard_scale_len[live] += 1.0
                 raw = getattr(robot_data, "cri_filter_raw", None)
                 delta_cmd = getattr(robot_data, "cri_filter_delta", None)
                 if isinstance(raw, torch.Tensor) and isinstance(delta_cmd, torch.Tensor):
@@ -1139,6 +1263,20 @@ def _run_one_shot_eval(
             _write_still_over_cri_flow(export_csv_dir, still_over_traces)
         if flat_scale_curves:
             _write_flat_speed_linearity(export_csv_dir, flat_scale_curves, flat_scale_index)
+        if hard_scale_hits is not None and hard_scale_len is not None:
+            _write_hard_scale_counts(export_csv_dir, hard_scale_hits, hard_scale_len, None)
+        if filter_still_hits is not None and hard_scale_len is not None:
+            _write_hard_scale_counts(
+                export_csv_dir,
+                filter_still_hits,
+                hard_scale_len,
+                q_trace,
+                stem="filter_still_over",
+                label="filter still over 0.96",
+                rank_by_rate=True,
+                still_trace=still_trace,
+                n_each=4,
+            )
         if filtered_over_steps is not None and raw_peak is not None and filter_delta_max is not None:
             _write_filtered_over_limit(
                 export_csv_dir,

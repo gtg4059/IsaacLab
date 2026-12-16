@@ -231,9 +231,9 @@ def rewind_arm_on_cri_limit(
     """Rewind to the stored spawn when CRI crosses a limit.
 
     ``enabled`` is the curriculum toggle for the OVF threshold in
-    ``terminations.OVF``. The filter's 0.96 certificate is not scored again
-    on the arrived joint state, so that path does not rewind. A command the
-    filter left above ``terminations.OVF`` still returns the arm while this toggle is on.
+    ``terminations.OVF``. The peak is the stored CRI or, when play has
+    replaced it with the slowed command, the filter certificate from before
+    that replacement. A peak above the OVF coefficient returns the arm.
     The episode is not reset.
     ``_ovf_rewind_count`` is logged as ``Metrics/reach/ovf_penalty``.
     """
@@ -248,9 +248,8 @@ def rewind_arm_on_cri_limit(
         term = getattr(env, "termination_manager", None)
         names = getattr(term, "active_terms", None)
         if term is not None and names is not None and "OVF" in names:
-            cri, _ = torch.max(asset.data.CRI, dim=1)
             threshold = float(term.get_term_cfg("OVF").params["threshold"])
-            crossed = cri > threshold
+            crossed = asset.data.cri_ovf_peak() > threshold
     filtered = getattr(env, "_filtered_cri_over_limit", None)
     if isinstance(filtered, torch.Tensor) and filtered.shape[0] == n:
         crossed = crossed | filtered.to(device=device, dtype=torch.bool)
@@ -265,7 +264,7 @@ def rewind_arm_on_cri_limit(
         env._ovf_rewind_count = torch.zeros(n, device=device)
     if os.environ.get("SFD_OVF_REWIND_LOG") == "1" and bool(crossed.any()):
         ids = crossed.nonzero(as_tuple=False).flatten()
-        cri_now, _ = torch.max(asset.data.CRI, dim=1)
+        cri_now = asset.data.cri_ovf_peak()
         joint_spd = torch.linalg.norm(asset.data.joint_vel[ids], dim=-1)
         cmd = getattr(asset.data, "_cri_filter_qd_cmd", None)
         if isinstance(cmd, torch.Tensor) and cmd.shape[0] == n:

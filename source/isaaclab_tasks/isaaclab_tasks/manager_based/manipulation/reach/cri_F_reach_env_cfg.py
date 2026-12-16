@@ -17,16 +17,17 @@ sent command is a shortened QP step along the approach gradient. A step that
 is still over 0.96 is multiplied once by that step's approach-gradient scale.
 A prediction that is still at or above 0.96 is sent at 10% speed in training,
 without another forward. Play forwards 0.12 speed once and sends it only when
-that forward is at or under 0.96. Play replaces the certificate with
-``CRI(q + qd_scaled * dt, qd_scaled)``.
+that forward is at or under 0.96. Play replaces the stored CRI with
+``CRI(q + qd_scaled * dt, qd_scaled)`` and keeps the certificate peak from
+before that replacement.
 From the same step, ``action_rate`` is 0 and each 10% step pays weight −1.
 The stored CRI in training is the DLL certificate from ``run_cri_filter``.
-A 10% step does not replace it. Play does, with the slowed command. The
-observation is that prediction from the previous step. The current
-joint state is the same prediction, so it does not rewind again.
-``Episode_CRI_Filter/filtered_ovf`` stays 0. Rewind waits until the prediction
-exceeds 1.3.
-The episode keeps its goal. Play records the attempt that starts at a 1.3
+A 10% step does not replace it. The observation is that prediction from the
+previous step. Rewind, in training and in play, uses the larger of the stored
+CRI and that certificate peak, and returns the arm when it exceeds
+``terminations.OVF``.
+``Episode_CRI_Filter/filtered_ovf`` stays 0.
+The episode keeps its goal. Play records the attempt that starts at an OVF
 rewind.
 
 The arm action calls ``run_cri_filter`` so the CRI observation stays
@@ -246,7 +247,7 @@ class CRIFRewardsCfg:
     ovf_rewind_bonus = RewTerm(
         func=mdp.ovf_rewind_bonus,
         weight=-0.02,
-        params={"threshold": 1.06},
+        params={"threshold": 0.96},
     )
     termination_penalty = RewTerm(func=mdp.is_terminated, weight=0.0)
     # −0.1 until _FILTER_ON_STEP, then 0.
@@ -321,7 +322,7 @@ class CRIFEventCfg:
                 "wrist_2_joint": (0.0, 0.0),
                 "wrist_3_joint": (0.0, 0.0),
             },
-            # A timeout is a new episode, so it draws a new arm. A 1.3 rewind
+            # A timeout is a new episode, so it draws a new arm. An OVF rewind
             # restores this episode's spawn and does not run this event.
             "keep_failed_spawn": False,
         },
@@ -366,7 +367,7 @@ class CRIFCurriculumCfg:
             "modify_params": {
                 "switch_step": _ONE_SHOT_UNTIL,
                 "initial_weight": -0.02,
-                "final_weight": -10.0,
+                "final_weight": -20.0,
             },
         },
     )
@@ -428,7 +429,7 @@ class CRIFCurriculumCfg:
             "modify_params": {
                 "switch_step": _FILTER_ON_STEP,
                 "initial_weight": 0.0,
-                "final_weight": -10.0,
+                "final_weight": -100.0,
             },
         },
     )
@@ -474,12 +475,12 @@ def apply_cri_f(cfg, *, joint_names: list[str], ee_body: str, arm_links: list[st
     cfg.observations.policy.ee_pose_error.params["asset_cfg"].body_names = [ee_body]
     cfg.observations.policy.link_lin_vel.params["asset_cfg"].body_names = list(arm_links)
     cfg.events.resample_ee_pose_on_reach.params["asset_cfg"].body_names = [ee_body]
-    # A timeout is a new episode, so it draws a new arm. A 1.3 rewind does not.
+    # A timeout is a new episode, so it draws a new arm. An OVF rewind does not.
     cfg.events.reset_robot_joints.params["keep_failed_spawn"] = False
 
 
 def apply_cri_f_play(cfg) -> None:
-    """Play: filter from the first step, end on the first reach, rewind above 1.3.
+    """Play: filter from the first step, end on the first reach, rewind above OVF.
 
     A prediction at or above 0.96 is forwarded once at 0.12 speed. Play sends
     that command only when the forward is at or under 0.96, and otherwise
@@ -495,7 +496,7 @@ def apply_cri_f_play(cfg) -> None:
         cfg.curriculum.cri_filter_enabled = None
     if hasattr(cfg.events, "rewind_on_cri"):
         cfg.events.rewind_on_cri.params["enabled"] = True
-    # A timeout does not restore the attempt's spawn. The 1.3 event does.
+    # A timeout does not restore the attempt's spawn. The OVF rewind does.
     cfg.events.reset_robot_joints.params["keep_failed_spawn"] = False
 
 

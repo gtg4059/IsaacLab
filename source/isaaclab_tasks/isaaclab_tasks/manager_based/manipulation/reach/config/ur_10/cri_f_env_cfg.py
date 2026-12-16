@@ -178,7 +178,7 @@ class UR10CRIFReachEnvCfg(CRIFReachEnvCfg):
 
 @configclass
 class UR10CRIFReachEnvCfg_PLAY(UR10CRIFReachEnvCfg):
-    """UR10 play. One env, no observation noise, filter on, rewind above 1.3."""
+    """UR10 play. One env, no observation noise, filter on, rewind above OVF."""
 
     def __post_init__(self):
         super().__post_init__()

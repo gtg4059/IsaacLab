@@ -66,9 +66,9 @@ def cri_boundary_continue(
 ) -> torch.Tensor:
     """Keep the episode alive when CRI exceeds ``threshold``.
 
-    The threshold stays on this term for the curriculum and for the OVF penalty.
-    Crossing does not end the episode and does not rewind the arm. The penalty
-    pays on that step, and the clock keeps running until a reach or the horizon.
+    The threshold stays on this term for the curriculum and for the OVF rewind.
+    Crossing does not end the episode. ``rewind_on_cri`` returns the arm when
+    the filter certificate exceeds this coefficient, including during play.
     """
     del asset_cfg, threshold
     return torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
