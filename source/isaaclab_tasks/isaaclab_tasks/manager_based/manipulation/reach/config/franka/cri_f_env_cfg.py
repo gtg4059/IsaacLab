@@ -72,6 +72,12 @@ class FrankaCRIFReachEnvCfg(CRIFReachEnvCfg):
             if name.startswith("panda_joint") and "*" not in name
         ]
         use_ee_ik_reset(self, arm, "panda_hand")
+        # The arm command is inverse-dynamics torque. Zero drive gains so the
+        # position and velocity targets do not add a joint force. The hand stays PD.
+        actuators = dict(self.scene.robot.actuators)
+        actuators["panda_shoulder"] = actuators["panda_shoulder"].replace(stiffness=0.0, damping=0.0)
+        actuators["panda_forearm"] = actuators["panda_forearm"].replace(stiffness=0.0, damping=0.0)
+        self.scene.robot.actuators = actuators
         apply_cri_f(self, joint_names=["panda_joint.*"], ee_body="panda_hand", arm_links=_PANDA_ARM_LINKS)
 
 

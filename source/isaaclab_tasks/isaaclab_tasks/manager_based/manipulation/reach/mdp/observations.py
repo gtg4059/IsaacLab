@@ -367,10 +367,12 @@ def cri_filter_pre(
 ) -> torch.Tensor:
     """CRI from the previous control step, one value per collision point.
 
-    The value is the prediction ``CRI(q + qd_cmd * dt, qd_cmd)`` of the command
-    that was sent. The current joint state is that prediction, so it is not
-    solved again. The arm starts at rest, so the first observation of an
-    episode is 0 at every collision point.
+    An acceleration command stores ``CRI(q_sent, qd_sent)``. ``q_sent`` is
+    ``q + qd_sent * dt`` and ``qd_sent`` is the end velocity of that torque step. A
+    velocity command stores ``CRI(q + qd_cmd * dt, qd_cmd)``. The current
+    joint state is that prediction, so it is not solved again. The arm starts
+    at rest, so the first observation of an episode is 0 at every collision
+    point.
     """
     asset: Articulation = env.scene[asset_cfg.name]
     step = int(getattr(env, "common_step_counter", 0))

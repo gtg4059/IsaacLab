@@ -9,19 +9,21 @@ A reach ends the episode and pays 600. The target is not redrawn inside
 that episode. The next target is the one drawn for the following episode.
 ``is_alive`` is 0 until iteration 6000, then −2, and −4 once the filter is on.
 
-Until ``48 * 8000`` the sent command is the policy velocity, and a raw CRI
-above 1.06 pays :func:`mdp.ovf_rewind_bonus`. After that step the filter holds
-the sent command at 0.96 and the pose-tracking penalties go to 0. The OVF term
-still reads the unfiltered command, so a raw peak above 1.06 keeps paying. The
-sent command is a shortened QP step along the approach gradient. A step that
-is still over 0.96 is multiplied once by that step's approach-gradient scale.
+Until ``48 * 8000`` the sent command is the inverse-dynamics torque of the
+policy acceleration, and a raw CRI above 1.06 pays :func:`mdp.ovf_rewind_bonus`.
+After that step the filter holds the sent command at 0.96 and the
+pose-tracking penalties go to 0. The OVF term still reads the unfiltered
+command, so a raw peak above 1.06 keeps paying. The sent command is a
+shortened QP step along the approach gradient. A step that is still over
+0.96 is multiplied once by that step's approach-gradient scale.
 A prediction that is still at or above 0.96 is sent at 10% speed in training,
 without another forward. Play forwards 0.12 speed once and sends it only when
 that forward is at or under 0.96. Play replaces the stored CRI with
-``CRI(q + qd_scaled * dt, qd_scaled)`` and keeps the certificate peak from
-before that replacement.
+``CRI(q_sent, qd_scaled)`` and keeps the certificate peak from before that
+replacement. ``q_sent`` is ``q + qd_end * dt`` for that scaled end velocity.
 From the same step, ``action_rate`` is 0 and each 10% step pays weight −1.
-The stored CRI in training is the DLL certificate from ``run_cri_filter``.
+The stored CRI in training is the DLL certificate of that end state. A QP
+step that changes the end velocity stores ``AtMotionState(q_sent, qd_sent)``.
 A 10% step does not replace it. The observation is that prediction from the
 previous step. Rewind, in training and in play, uses the larger of the stored
 CRI and that certificate peak, and returns the arm when it exceeds
@@ -32,8 +34,9 @@ rewind.
 
 The arm action calls ``run_cri_filter`` so the CRI observation stays
 :func:`mdp.cri_filter_pre`. ``filter_enabled`` is False until the curriculum
-turns it on, so early joint commands are the policy velocity. Play applies
-the filter from the first step and always ends on the first reach.
+turns it on, so early joint commands are the torque of the policy
+acceleration. Play applies the filter from the first step and always ends on
+the first reach.
 
 UR10: :class:`~isaaclab_tasks.manager_based.manipulation.reach.config.ur_10.cri_f_env_cfg.UR10CRIFReachEnvCfg`
 Franka: :class:`~isaaclab_tasks.manager_based.manipulation.reach.config.franka.cri_f_env_cfg.FrankaCRIFReachEnvCfg`
@@ -42,6 +45,8 @@ Launch from the IsaacLab repo root:
 
 * Train UR10: ``./isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/train.py --task Isaac-Reach-UR10-CRI-F-v0``
 * Play UR10: ``./isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/play.py --task Isaac-Reach-UR10-CRI-F-Play-v0 --num_envs 1``
+* Train UR10, drive integrates the acceleration: ``./isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/train.py --task Isaac-Reach-UR10-CRI-F-Acc-v0``
+* Play that plant: ``./isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/play.py --task Isaac-Reach-UR10-CRI-F-Acc-Play-v0 --num_envs 1``
 * Train Franka: ``./isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/train.py --task Isaac-Reach-Franka-CRI-F-v0``
 * Play Franka: ``./isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/play.py --task Isaac-Reach-Franka-CRI-F-Play-v0 --num_envs 1``
 """
@@ -160,10 +165,11 @@ class CRIFObservationsCfg:
             params={"command_name": "ee_pose", "asset_cfg": SceneEntityCfg("robot", body_names="ee_link")},
             noise=Unoise(n_min=-0.002, n_max=0.002),
         )
-        # Previous step's prediction CRI(q + qd_cmd * dt, qd_cmd).
+        # Previous step's prediction CRI(q_sent, qd_sent).
         CRI = ObsTerm(func=mdp.cri_filter_pre)
         joint_pos = ObsTerm(func=mdp.joint_pos, noise=Unoise(n_min=-0.001, n_max=0.001))
         joint_vel = ObsTerm(func=mdp.joint_vel, noise=Unoise(n_min=-0.001, n_max=0.001))
+        joint_acc = ObsTerm(func=mdp.joint_acc, noise=Unoise(n_min=-0.001, n_max=0.001))
         # Base-frame linear velocity of each arm link and the EE.
         link_lin_vel = ObsTerm(
             func=mdp.link_lin_vel_b,
@@ -183,7 +189,7 @@ class CRIFObservationsCfg:
         def __post_init__(self):
             self.enable_corruption = True
             self.concatenate_terms = True
-            self.history_length = 3
+            self.history_length = 5
 
     policy: PolicyCfg = PolicyCfg()
 
@@ -218,7 +224,7 @@ class CRIFCommandsCfg:
 
 @configclass
 class CRIFActionsCfg:
-    """Arm velocity. The robot config fills the term through :func:`apply_cri_f`."""
+    """Arm acceleration. The robot config fills the term through :func:`apply_cri_f`."""
 
     arm_action: ActionTerm = MISSING
     gripper_action: ActionTerm | None = None
@@ -242,7 +248,7 @@ class CRIFRewardsCfg:
         params={"asset_cfg": SceneEntityCfg("robot", body_names="ee_link"), "command_name": "ee_pose"},
     )
     # Soft line at 1.06 on the raw CRI of the policy command. y = 0 at or below it.
-    # Above it, y = max raw CRI - 1.06. Weight is -0.02 until _ONE_SHOT_UNTIL, then -10.
+    # Above it, y = max raw CRI - 1.06. Weight is -0.02, then -20, then 0.
     # Crossing 1.2 rewinds the arm and does not end the episode.
     ovf_rewind_bonus = RewTerm(
         func=mdp.ovf_rewind_bonus,
@@ -356,18 +362,22 @@ class CRIFCurriculumCfg:
     A reach ends the episode and pays 600 for the whole run. The target is not
     redrawn inside the episode. The filter turns on at ``_FILTER_ON_STEP``, and
     the pose-tracking penalties go to 0. ``action_rate`` goes to 0, and a 10%
-    step pays −1. ``is_alive`` is 0, then −2, then −4.
+    step pays −1. ``ovf_rewind_bonus`` is −0.02, then −20, then 0.
+    ``is_alive`` is 0, then −2, then −4.
     """
 
+    # −0.02 until iteration 4000, −20 until the filter turns on, then 0.
     ovf_rewind_bonus_weight = CurrTerm(
         func=mdp.modify_term_cfg,
         params={
             "address": "rewards.ovf_rewind_bonus.weight",
-            "modify_fn": mdp.reward_weight_step_by_step,
+            "modify_fn": mdp.reward_weight_two_steps,
             "modify_params": {
-                "switch_step": _ONE_SHOT_UNTIL,
+                "first_step": _ONE_SHOT_UNTIL,
+                "second_step": _FILTER_ON_STEP,
                 "initial_weight": -0.02,
-                "final_weight": -20.0,
+                "mid_weight": -20.0,
+                "final_weight": 0.0,
             },
         },
     )
@@ -453,16 +463,20 @@ class CRIFCurriculumCfg:
 def apply_cri_f(cfg, *, joint_names: list[str], ee_body: str, arm_links: list[str] | tuple[str, ...]) -> None:
     """Solve the CRI-level QP on every force and pressure row.
 
-    ``filter_enabled`` stays false so training sends the policy velocity until
-    the curriculum turns the filter on. Once that flag is on, a certificate
-    still at or above 0.96 is sent at 10% speed. ``ee_body`` and ``arm_links``
-    replace the observation and reach-resample defaults for this robot.
+    ``filter_enabled`` stays false so training sends the inverse-dynamics torque
+    of the policy acceleration until the curriculum turns the filter on. The
+    filter decision variable is joint torque. ``AtMotionState`` supplies
+    the forward difference of each collision-point CRI at ``q + qd_end * dt``.
+    Once that flag is on, a certificate still at or above 0.96 is sent at 10% speed.
+    ``scale`` is 30 rad/s², which changes joint speed by 2 rad/s in one
+    1/15 s step. ``ee_body`` and ``arm_links`` replace the observation and
+    reach-resample defaults for this robot.
     """
-    cfg.actions.arm_action = mdp.JointVelocityCriFilterActionCfg(
+    cfg.actions.arm_action = mdp.JointAccelerationCriFilterActionCfg(
         asset_name="robot",
         joint_names=list(joint_names),
-        scale=2.0,
-        use_default_offset=True,
+        scale=30.0,
+        use_default_offset=False,
         cri_limit=0.96,
         realized_cri_limit=0.96,
         direction_gain=0.9,
@@ -482,10 +496,12 @@ def apply_cri_f(cfg, *, joint_names: list[str], ee_body: str, arm_links: list[st
 def apply_cri_f_play(cfg) -> None:
     """Play: filter from the first step, end on the first reach, rewind above OVF.
 
-    A prediction at or above 0.96 is forwarded once at 0.12 speed. Play sends
-    that command only when the forward is at or under 0.96, and otherwise
-    forwards 0.1 speed. Training still sends 0.1 and does not recompute. A
-    reach still ends the episode and pays 600, and the target is not redrawn.
+    A prediction at or above 0.96 is forwarded once at 0.12 of the end velocity.
+    That forward is AtMotionState at ``q + qd_end * dt`` of the
+    scaled command. Play sends that command only when the forward is at or under
+    0.96, and otherwise forwards 0.1 of the end velocity. Training still sends
+    0.1 and does not recompute. A reach still ends the episode and pays 600,
+    and the target is not redrawn.
     """
     cfg.actions.arm_action.filter_enabled = True
     cfg.actions.arm_action.hard_scale_check = True

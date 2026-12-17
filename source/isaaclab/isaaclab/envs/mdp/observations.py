@@ -265,6 +265,20 @@ def joint_vel_rel(env: ManagerBasedEnv, asset_cfg: SceneEntityCfg = SceneEntityC
 
 
 @generic_io_descriptor(
+    observation_type="JointState", on_inspect=[record_joint_names, record_dtype, record_shape], units="rad/s^2"
+)
+def joint_acc(env: ManagerBasedEnv, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")) -> torch.Tensor:
+    """Joint acceleration from :attr:`ArticulationData.joint_acc`.
+
+    The value is the finite difference ``(joint_vel - previous_joint_vel) / dt``
+    already stored on the articulation. Only the joints in :attr:`asset_cfg.joint_ids`
+    are returned.
+    """
+    asset: Articulation = env.scene[asset_cfg.name]
+    return asset.data.joint_acc[:, asset_cfg.joint_ids]
+
+
+@generic_io_descriptor(
     observation_type="JointState", on_inspect=[record_joint_names, record_dtype, record_shape], units="N.m"
 )
 def joint_effort(env: ManagerBasedEnv, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")) -> torch.Tensor:

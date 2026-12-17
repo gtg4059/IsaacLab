@@ -63,6 +63,13 @@ class UR10ReachCRIFPPORunnerCfg(UR10ReachPPORunnerCfg):
 
 
 @configclass
+class UR10ReachCRIFAccPPORunnerCfg(UR10ReachCRIFPPORunnerCfg):
+    """Same PPO setup as CRI-F. Logs stay in a separate run directory."""
+
+    experiment_name = "reach_ur10_cri_f_acc"
+
+
+@configclass
 class UR10ReachSIMPNetPPORunnerCfg(UR10ReachPPORunnerCfg):
     """PPO runner whose actor is the SIMPNet trunk. The critic stays an MLP."""
 

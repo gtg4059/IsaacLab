@@ -24,6 +24,65 @@ import sfd_coreservice
 
 _cudacri_dir = Path(__file__).resolve().parent
 
+
+def acceleration_cbf_delta(
+    cri: torch.Tensor, jac: torch.Tensor, limit: float, passes: int = 4
+) -> torch.Tensor:
+    """Minimum-norm acceleration change for the level set ``cri <= limit``.
+
+    ``cri`` has shape (N, P) and ``jac`` is ``∂cri/∂qdd`` with shape (N, P, J).
+    Each pass removes the worst point's excess with one step along that row.
+    """
+    delta = cri.new_zeros(cri.shape[0], jac.shape[-1])
+    rows = torch.arange(cri.shape[0], device=cri.device)
+    for _ in range(int(passes)):
+        pred = cri + torch.einsum("npj,nj->np", jac, delta)
+        excess = pred - float(limit)
+        worst, index = excess.max(dim=-1)
+        gradient = jac[rows, index]
+        denom = gradient.pow(2).sum(dim=-1).clamp_min(1.0e-8)
+        step = torch.where(worst > 0.0, worst / denom, torch.zeros_like(worst))
+        delta = delta - step.unsqueeze(-1) * gradient
+    return delta
+
+
+def torque_cbf_delta(
+    cri: torch.Tensor,
+    jac: torch.Tensor,
+    limit: float,
+    tau: torch.Tensor,
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    passes: int = 4,
+) -> torch.Tensor:
+    """Minimum-norm torque change for ``cri <= limit`` inside the torque box.
+
+    ``jac`` is ``∂cri/∂τ`` with shape (N, P, J). A joint already on a torque
+    bound is left out of the step when the correction would leave the box.
+    The returned change keeps ``tau + delta`` inside ``[lower, upper]``.
+    """
+    delta = cri.new_zeros(cri.shape[0], jac.shape[-1])
+    rows = torch.arange(cri.shape[0], device=cri.device)
+    lower = lower.to(device=tau.device, dtype=tau.dtype)
+    upper = upper.to(device=tau.device, dtype=tau.dtype)
+    for _ in range(int(passes)):
+        pred = cri + torch.einsum("npj,nj->np", jac, delta)
+        excess = pred - float(limit)
+        worst, index = excess.max(dim=-1)
+        gradient = jac[rows, index]
+        held = tau + delta
+        # The correcting step is ``-(excess / ||g||^2) g``, so a positive
+        # component of ``g`` decreases that joint's torque.
+        blocked = ((held >= upper - 1.0e-6) & (gradient < 0.0)) | ((held <= lower + 1.0e-6) & (gradient > 0.0))
+        free = torch.where(blocked, torch.zeros_like(gradient), gradient)
+        denom = free.pow(2).sum(dim=-1)
+        active = (worst > 0.0) & (denom > 1.0e-8)
+        step = torch.where(active, worst / denom.clamp_min(1.0e-8), torch.zeros_like(worst))
+        delta = delta - step.unsqueeze(-1) * free
+        delta = torch.maximum(torch.minimum(tau + delta, upper), lower) - tau
+    return delta
+
+
 class ArticulationData:
     """Data container for an articulation.
 
@@ -116,6 +175,9 @@ class ArticulationData:
         self._cri_filter_qd_rl: torch.Tensor | None = None
         # Joint position the last filter call actually forwarded.
         self._cri_filter_q: torch.Tensor | None = None
+        # Start of a torque step. None keeps the constant-velocity pose.
+        self._cri_accel_q_start: torch.Tensor | None = None
+        self._cri_accel_qd_start: torch.Tensor | None = None
         # 0 already under the limit, 1..4 the pass that crossed under, -1 still over.
         self._cri_filter_hard_passes: torch.Tensor | None = None
         # {env, 5}. Column 0 is CRI entering the loop. Column k is held CRI after pass k.
@@ -1744,10 +1806,11 @@ class ArticulationData:
                 flush=True,
             )
 
-    def _pose_after_command(self, q_in: torch.Tensor, qd_cmd: torch.Tensor) -> torch.Tensor:
-        """Pose after holding ``qd_cmd`` for one control step, starting from rest.
+    def cbf_dt(self) -> float:
+        """Control step the DLL certificate uses, in seconds.
 
-        Matches ``NormalizeCbfDtSec`` in the filter: ``SFD_CBF_DT`` or 1/15 s.
+        Matches ``NormalizeCbfDtSec``: ``SFD_CBF_DT`` when that variable is a
+        positive number, otherwise 1/15 s.
         """
         raw = os.environ.get("SFD_CBF_DT", "")
         try:
@@ -1756,10 +1819,415 @@ class ArticulationData:
             dt = 0.0
         if not (dt > 1.0e-6):
             dt = 1.0 / 15.0
+        return dt
+
+    def _pose_after_command(self, q_in: torch.Tensor, qd_cmd: torch.Tensor) -> torch.Tensor:
+        """Pose after holding ``qd_cmd`` for one control step, starting from rest.
+
+        Matches ``NormalizeCbfDtSec`` in the filter: ``SFD_CBF_DT`` or 1/15 s.
+        """
+        dt = self.cbf_dt()
         qd = qd_cmd if qd_cmd.dtype == q_in.dtype else qd_cmd.to(dtype=q_in.dtype)
         if qd.shape != q_in.shape:
             qd = qd.reshape_as(q_in)
         return q_in + qd * dt
+
+    def _pose_after_acceleration(
+        self, q_start: torch.Tensor, qd_start: torch.Tensor, qd_end: torch.Tensor
+    ) -> torch.Tensor:
+        """End pose of one torque step that realizes ``qd_end``.
+
+        ``qd_end`` already includes ``qd_start``. PhysX integrates the updated
+        velocity, so ``q_end = q_start + qd_end * dt``. ``dt`` is :meth:`cbf_dt`.
+        """
+        del qd_start
+        dt = self.cbf_dt()
+        qd1 = qd_end if qd_end.dtype == q_start.dtype else qd_end.to(dtype=q_start.dtype)
+        if qd1.shape != q_start.shape:
+            qd1 = qd1.reshape_as(q_start)
+        return q_start + qd1 * dt
+
+    def _pose_for_sent_command(self, q_in: torch.Tensor, qd_cmd: torch.Tensor) -> torch.Tensor:
+        """Pose whose CRI the sent command certifies.
+
+        A torque step uses the stored start state and integrates ``qd_cmd``.
+        A velocity command keeps ``q_in + qd_cmd * dt``.
+        """
+        q_start = self._cri_accel_q_start
+        qd_start = self._cri_accel_qd_start
+        if (
+            isinstance(q_start, torch.Tensor)
+            and isinstance(qd_start, torch.Tensor)
+            and q_start.shape == q_in.shape
+            and qd_start.shape == q_in.shape
+        ):
+            return self._pose_after_acceleration(q_start, qd_start, qd_cmd)
+        return self._pose_after_command(q_in, qd_cmd)
+
+    def _remember_accel_start(self, q_start: torch.Tensor, qd_start: torch.Tensor, like: torch.Tensor) -> None:
+        """Keep the start state used to rebuild an acceleration step after the QP."""
+        q_s = q_start.detach()
+        qd_s = qd_start.detach()
+        if q_s.dtype != torch.float64:
+            q_s = q_s.to(dtype=torch.float64)
+        if qd_s.dtype != torch.float64:
+            qd_s = qd_s.to(dtype=torch.float64)
+        if q_s.shape != like.shape or qd_s.shape != like.shape:
+            logger.warning(
+                "acceleration start shape %s/%s does not match command %s; velocity pose stays",
+                tuple(q_s.shape),
+                tuple(qd_s.shape),
+                tuple(like.shape),
+            )
+            self._cri_accel_q_start = None
+            self._cri_accel_qd_start = None
+            return
+        if not q_s.is_contiguous():
+            q_s = q_s.contiguous()
+        if not qd_s.is_contiguous():
+            qd_s = qd_s.contiguous()
+        if self._cri_accel_q_start is None or self._cri_accel_q_start.shape != q_s.shape:
+            self._cri_accel_q_start = q_s.clone()
+        else:
+            self._cri_accel_q_start.copy_(q_s)
+        if self._cri_accel_qd_start is None or self._cri_accel_qd_start.shape != qd_s.shape:
+            self._cri_accel_qd_start = qd_s.clone()
+        else:
+            self._cri_accel_qd_start.copy_(qd_s)
+
+    def _splice_cri_rows(self, rows: torch.Tensor, cri: torch.Tensor) -> None:
+        """Write ``cri`` into the stored certificate on ``rows`` only."""
+        stored = self._CRI_float.data
+        if not isinstance(stored, torch.Tensor) or not isinstance(cri, torch.Tensor):
+            return
+        n = int(rows.shape[0])
+        if cri.shape[0] != n or stored.shape[0] != n:
+            return
+        src = cri.reshape(n, -1).to(dtype=stored.dtype).clamp(min=0.0, max=2.0)
+        dst = stored.reshape(n, -1)
+        if src.shape[-1] != dst.shape[-1]:
+            return
+        dst[rows] = src[rows]
+        raw = self._CRI.data
+        if isinstance(raw, torch.Tensor) and raw.shape[0] == n:
+            raw_dst = raw.reshape(n, -1)
+            if raw_dst.shape[-1] == src.shape[-1]:
+                raw_dst[rows] = src[rows].to(dtype=raw_dst.dtype)
+
+    def _replace_changed_accel_cri(self, qd_rl: torch.Tensor, qd_cmd: torch.Tensor) -> None:
+        """Store ``AtMotionState(q_sent, qd_sent)`` on rows whose end velocity changed.
+
+        The library forward of a shifted ``q_in`` matches the acceleration end
+        state only at the velocity that entered the QP. This call is
+        ``AtMotionState``, not another ``run_cri_filter``.
+        """
+        q_start = self._cri_accel_q_start
+        qd_start = self._cri_accel_qd_start
+        if not isinstance(q_start, torch.Tensor) or not isinstance(qd_start, torch.Tensor):
+            return
+        if qd_cmd.shape != qd_rl.shape:
+            qd_cmd = qd_cmd.reshape_as(qd_rl)
+        changed = ~torch.isclose(qd_cmd, qd_rl, rtol=1.0e-4, atol=1.0e-5).all(dim=-1)
+        if not bool(changed.any()):
+            return
+        q_sent = self._pose_after_acceleration(q_start, qd_start, qd_cmd)
+        predicted = self._forward_command_cri(q_sent, qd_cmd)
+        if not isinstance(predicted, torch.Tensor):
+            return
+        self._splice_cri_rows(changed, predicted)
+
+    def _bound_end_velocity(
+        self,
+        qd_start: torch.Tensor,
+        qdd: torch.Tensor,
+        dt: float,
+        speed_limit: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """End velocity of ``qdd``, clipped to the joint speed box, and the qdd that remains."""
+        qd_end = qd_start + qdd * dt
+        if speed_limit is not None:
+            limit = speed_limit.to(dtype=qd_end.dtype, device=qd_end.device)
+            qd_end = qd_end.clamp(-limit, limit)
+        qdd_used = (qd_end - qd_start) / dt
+        return qd_end, qdd_used
+
+    def _probe_acceleration_column(
+        self,
+        q_start: torch.Tensor,
+        qd_start: torch.Tensor,
+        qdd: torch.Tensor,
+        column: int,
+        eps: float,
+        dt: float,
+        speed_limit: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """One joint step that the speed box does not erase. The last tensor is ``Δqdd``.
+
+        A row already on the upper speed bound is probed in the other direction.
+        """
+        step = torch.zeros_like(qdd)
+        step[:, column] = eps
+        _, qdd_up = self._bound_end_velocity(qd_start, qdd + step, dt, speed_limit)
+        moved = (qdd_up[:, column] - qdd[:, column]).abs() > abs(eps) * 1.0e-3
+        sign = torch.where(moved, torch.ones_like(moved, dtype=qdd.dtype), -torch.ones_like(moved, dtype=qdd.dtype))
+        step[:, column] = sign * eps
+        qd_probe, qdd_probe = self._bound_end_velocity(qd_start, qdd + step, dt, speed_limit)
+        q_probe = self._pose_after_acceleration(q_start, qd_start, qd_probe)
+        return q_probe, qd_probe, qdd_probe[:, column] - qdd[:, column]
+
+    def project_acceleration_cbf(
+        self,
+        q_start: torch.Tensor,
+        qd_start: torch.Tensor,
+        qdd: torch.Tensor,
+        columns: torch.Tensor,
+        speed_limit: torch.Tensor | None,
+        limit: float,
+    ) -> torch.Tensor:
+        """CBF-QP in joint acceleration. Returns the sent end velocity.
+
+        The barrier is ``0.96 - CRI`` at the torque-step end state
+        ``q + qd_end * dt``.
+        ``∂CRI/∂qdd`` is a forward difference of ``AtMotionState`` on each
+        controlled joint. The step is the minimum-norm change of ``qdd``.
+        A re-forward that is still over the limit is tried at half and quarter
+        length. This does not call ``run_cri_filter``.
+        """
+        dt = float(self.cbf_dt())
+        qdd = qdd.detach()
+        if qdd.dtype != torch.float64:
+            qdd = qdd.to(dtype=torch.float64)
+        qd_end, qdd = self._bound_end_velocity(qd_start, qdd, dt, speed_limit)
+        q_end = self._pose_after_acceleration(q_start, qd_start, qd_end)
+        cri0 = self._forward_command_cri(q_end, qd_end)
+        if not isinstance(cri0, torch.Tensor) or cri0.numel() == 0:
+            if isinstance(self._cri_filter_qd_cmd, torch.Tensor):
+                self._cri_filter_qd_cmd.copy_(qd_end.to(dtype=self._cri_filter_qd_cmd.dtype))
+            return qd_end.to(dtype=torch.float32)
+        cri_rows = cri0.reshape(qdd.shape[0], -1).float()
+        peak = cri_rows.amax(dim=-1)
+        if not bool((peak > float(limit)).any()):
+            self._store_cri_output_buffers(cri0)
+            if isinstance(self._cri_filter_qd_cmd, torch.Tensor):
+                self._cri_filter_qd_cmd.copy_(qd_end.to(dtype=self._cri_filter_qd_cmd.dtype))
+            return qd_end.to(dtype=torch.float32)
+
+        eps = 1.0e-2 / dt
+        jac = cri_rows.new_zeros(cri_rows.shape[0], cri_rows.shape[-1], qdd.shape[-1])
+        cols = columns.detach().to(device=qdd.device, dtype=torch.long).reshape(-1)
+        for column in cols.tolist():
+            q_p, qd_p, d_qdd = self._probe_acceleration_column(
+                q_start, qd_start, qdd, int(column), eps, dt, speed_limit
+            )
+            cri_p = self._forward_command_cri(q_p, qd_p)
+            if not isinstance(cri_p, torch.Tensor):
+                continue
+            flat = cri_p.reshape(qdd.shape[0], -1).float()
+            width = min(flat.shape[-1], jac.shape[1])
+            denom = d_qdd.clamp(min=-1.0e6, max=1.0e6)
+            denom = torch.where(denom.abs() < abs(eps) * 1.0e-3, torch.ones_like(denom), denom)
+            jac[:, :width, int(column)] = (flat[:, :width] - cri_rows[:, :width]) / denom.unsqueeze(-1)
+
+        delta = acceleration_cbf_delta(cri_rows, jac, float(limit))
+        if cols.numel() == 0:
+            delta.zero_()
+        else:
+            keep = torch.zeros(delta.shape[-1], dtype=torch.bool, device=delta.device)
+            keep[cols] = True
+            delta = delta * keep.to(dtype=delta.dtype)
+        accepted = torch.zeros(qdd.shape[0], dtype=torch.bool, device=qdd.device)
+        qdd_best = qdd
+        qd_best = qd_end
+        cri_best = cri_rows.clone()
+        for scale in (1.0, 0.5, 0.25):
+            pending = ~accepted
+            if not bool(pending.any()):
+                break
+            qdd_try = torch.where(pending.unsqueeze(-1), qdd + delta * float(scale), qdd_best)
+            qd_try, qdd_try = self._bound_end_velocity(qd_start, qdd_try, dt, speed_limit)
+            q_try = self._pose_after_acceleration(q_start, qd_start, qd_try)
+            cri_try = self._forward_command_cri(q_try, qd_try)
+            if not isinstance(cri_try, torch.Tensor):
+                break
+            incoming = cri_try.reshape(qdd.shape[0], -1).float()
+            under = incoming.amax(dim=-1) <= float(limit)
+            take = pending & (under | (scale == 0.25))
+            qdd_best = torch.where(take.unsqueeze(-1), qdd_try, qdd_best)
+            qd_best = torch.where(take.unsqueeze(-1), qd_try, qd_best)
+            width = min(cri_best.shape[-1], incoming.shape[-1])
+            cri_best[take, :width] = incoming[take, :width]
+            accepted = accepted | (pending & under)
+            if scale == 0.25:
+                accepted = accepted | pending
+        if cri_best.numel() == cri0.numel() and cri_best.shape != cri0.shape:
+            cri_best = cri_best.reshape_as(cri0)
+        self._store_cri_output_buffers(cri_best)
+        if isinstance(self._cri_filter_qd_cmd, torch.Tensor):
+            self._cri_filter_qd_cmd.copy_(qd_best.to(dtype=self._cri_filter_qd_cmd.dtype))
+        return qd_best.to(dtype=torch.float32)
+
+    def _cbf_mass_bias(self, n: int, like: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Joint-block mass matrix and the Coriolis plus gravity compensation.
+
+        Both tensors use ``like``'s device and dtype. The leading ``n`` degrees
+        of freedom are the joints, matching the ITS inverse-dynamics measurement.
+        """
+        view = self._root_physx_view
+        mass = view.get_generalized_mass_matrices().to(device=like.device, dtype=like.dtype)
+        coriolis = view.get_coriolis_and_centrifugal_compensation_forces().to(device=like.device, dtype=like.dtype)
+        gravity = view.get_gravity_compensation_forces().to(device=like.device, dtype=like.dtype)
+        if mass.shape[-1] < n or coriolis.shape[-1] < n or gravity.shape[-1] < n:
+            raise RuntimeError(
+                f"inverse dynamics DOF {n} does not match mass {tuple(mass.shape)} "
+                f"coriolis {tuple(coriolis.shape)} gravity {tuple(gravity.shape)}"
+            )
+        return mass[:, :n, :n], coriolis[:, :n] + gravity[:, :n]
+
+    def _qdd_of_torque(
+        self,
+        tau: torch.Tensor,
+        mass: torch.Tensor,
+        bias: torch.Tensor,
+        columns: torch.Tensor,
+    ) -> torch.Tensor:
+        """Joint acceleration of a torque on ``columns``. Other joints stay at zero acceleration.
+
+        ``qdd = M_c^{-1}(τ_c - C_c - G_c)`` on the controlled principal submatrix.
+        A full-arm command uses the whole joint block.
+        """
+        qdd = torch.zeros_like(tau)
+        if int(columns.numel()) == 0:
+            return qdd
+        mass_c = mass[:, columns][:, :, columns].contiguous()
+        rhs = (tau[:, columns] - bias[:, columns]).unsqueeze(-1)
+        qdd[:, columns] = torch.linalg.solve(mass_c, rhs).squeeze(-1)
+        return qdd
+
+    def _torque_box(
+        self, n: int, effort_limit: torch.Tensor | None, like: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Lower and upper torque bounds, shape broadcastable to (N, n)."""
+        if effort_limit is None:
+            upper = torch.full((1, n), float("inf"), device=like.device, dtype=like.dtype)
+        else:
+            upper = effort_limit.to(device=like.device, dtype=like.dtype)
+            if upper.ndim == 1:
+                upper = upper.unsqueeze(0)
+            if int(upper.shape[-1]) != n:
+                raise RuntimeError(f"torque box width {int(upper.shape[-1])} does not match DOF {n}")
+        return -upper, upper
+
+    def project_torque_cbf(
+        self,
+        q_start: torch.Tensor,
+        qd_start: torch.Tensor,
+        qdd: torch.Tensor,
+        columns: torch.Tensor,
+        speed_limit: torch.Tensor | None,
+        effort_limit: torch.Tensor | None,
+        limit: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """CBF-QP in joint torque. Returns the end velocity and the sent torque.
+
+        The nominal torque is the inverse dynamics of ``qdd``. The barrier is
+        ``0.96 - CRI`` at ``q + qd_end * dt``, and ``∂CRI/∂τ`` is a forward
+        difference of ``AtMotionState`` through ``qdd = M^{-1}(τ - C - G)``.
+        The minimum-norm change of ``τ`` stays inside the torque box. A
+        re-forward still over the limit is tried at half and quarter length.
+        This does not call ``run_cri_filter``.
+        """
+        dt = float(self.cbf_dt())
+        qdd = qdd.detach()
+        if qdd.dtype != torch.float64:
+            qdd = qdd.to(dtype=torch.float64)
+        n = int(qdd.shape[-1])
+        mass, bias = self._cbf_mass_bias(n, qdd)
+        cols = columns.detach().to(device=qdd.device, dtype=torch.long).reshape(-1)
+        tau = bias + torch.bmm(mass, qdd.unsqueeze(-1)).squeeze(-1)
+        lower, upper = self._torque_box(n, effort_limit, tau)
+        tau = torch.maximum(torch.minimum(tau, upper), lower)
+        qdd = self._qdd_of_torque(tau, mass, bias, cols)
+        qd_end, qdd = self._bound_end_velocity(qd_start, qdd, dt, speed_limit)
+        q_end = self._pose_after_acceleration(q_start, qd_start, qd_end)
+
+        def pack(qd: torch.Tensor, effort: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            return qd.to(dtype=torch.float32), effort.to(dtype=torch.float32)
+
+        cri0 = self._forward_command_cri(q_end, qd_end)
+        if not isinstance(cri0, torch.Tensor) or cri0.numel() == 0:
+            if isinstance(self._cri_filter_qd_cmd, torch.Tensor):
+                self._cri_filter_qd_cmd.copy_(qd_end.to(dtype=self._cri_filter_qd_cmd.dtype))
+            return pack(qd_end, tau)
+        cri_rows = cri0.reshape(qdd.shape[0], -1).float()
+        peak = cri_rows.amax(dim=-1)
+        if not bool((peak > float(limit)).any()):
+            self._store_cri_output_buffers(cri0)
+            if isinstance(self._cri_filter_qd_cmd, torch.Tensor):
+                self._cri_filter_qd_cmd.copy_(qd_end.to(dtype=self._cri_filter_qd_cmd.dtype))
+            return pack(qd_end, tau)
+
+        diag = mass.diagonal(dim1=-2, dim2=-1).abs().clamp_min(1.0e-4)
+        jac = cri_rows.new_zeros(cri_rows.shape[0], cri_rows.shape[-1], n)
+        for column in cols.tolist():
+            eps = diag[:, int(column)] * (1.0e-2 / dt)
+            step = torch.zeros_like(tau)
+            step[:, int(column)] = eps
+            trial = torch.maximum(torch.minimum(tau + step, upper), lower)
+            moved = (trial[:, int(column)] - tau[:, int(column)]).abs() > eps.abs() * 1.0e-3
+            sign = torch.where(moved, torch.ones_like(eps), -torch.ones_like(eps))
+            step[:, int(column)] = sign * eps
+            tau_probe = torch.maximum(torch.minimum(tau + step, upper), lower)
+            qdd_probe = self._qdd_of_torque(tau_probe, mass, bias, cols)
+            qd_probe, _ = self._bound_end_velocity(qd_start, qdd_probe, dt, speed_limit)
+            q_probe = self._pose_after_acceleration(q_start, qd_start, qd_probe)
+            cri_p = self._forward_command_cri(q_probe, qd_probe)
+            if not isinstance(cri_p, torch.Tensor):
+                continue
+            flat = cri_p.reshape(qdd.shape[0], -1).float()
+            width = min(flat.shape[-1], jac.shape[1])
+            d_tau = tau_probe[:, int(column)] - tau[:, int(column)]
+            denom = torch.where(d_tau.abs() < eps.abs() * 1.0e-3, torch.ones_like(d_tau), d_tau)
+            jac[:, :width, int(column)] = (flat[:, :width] - cri_rows[:, :width]) / denom.unsqueeze(-1)
+
+        delta = torque_cbf_delta(cri_rows, jac, float(limit), tau, lower, upper)
+        if cols.numel() == 0:
+            delta.zero_()
+        else:
+            keep = torch.zeros(delta.shape[-1], dtype=torch.bool, device=delta.device)
+            keep[cols] = True
+            delta = delta * keep.to(dtype=delta.dtype)
+        accepted = torch.zeros(qdd.shape[0], dtype=torch.bool, device=qdd.device)
+        tau_best = tau
+        qd_best = qd_end
+        cri_best = cri_rows.clone()
+        for scale in (1.0, 0.5, 0.25):
+            pending = ~accepted
+            if not bool(pending.any()):
+                break
+            tau_try = torch.where(pending.unsqueeze(-1), tau + delta * float(scale), tau_best)
+            tau_try = torch.maximum(torch.minimum(tau_try, upper), lower)
+            qdd_try = self._qdd_of_torque(tau_try, mass, bias, cols)
+            qd_try, _ = self._bound_end_velocity(qd_start, qdd_try, dt, speed_limit)
+            q_try = self._pose_after_acceleration(q_start, qd_start, qd_try)
+            cri_try = self._forward_command_cri(q_try, qd_try)
+            if not isinstance(cri_try, torch.Tensor):
+                break
+            incoming = cri_try.reshape(qdd.shape[0], -1).float()
+            under = incoming.amax(dim=-1) <= float(limit)
+            take = pending & (under | (scale == 0.25))
+            tau_best = torch.where(take.unsqueeze(-1), tau_try, tau_best)
+            qd_best = torch.where(take.unsqueeze(-1), qd_try, qd_best)
+            width = min(cri_best.shape[-1], incoming.shape[-1])
+            cri_best[take, :width] = incoming[take, :width]
+            accepted = accepted | (pending & under)
+            if scale == 0.25:
+                accepted = accepted | pending
+        if cri_best.numel() == cri0.numel() and cri_best.shape != cri0.shape:
+            cri_best = cri_best.reshape_as(cri0)
+        self._store_cri_output_buffers(cri_best)
+        if isinstance(self._cri_filter_qd_cmd, torch.Tensor):
+            self._cri_filter_qd_cmd.copy_(qd_best.to(dtype=self._cri_filter_qd_cmd.dtype))
+        return pack(qd_best, tau_best)
 
     def _forward_command_cri(self, q_in: torch.Tensor, qd_cmd: torch.Tensor) -> torch.Tensor | None:
         """CRI of one joint-velocity command at ``q_in``. Does not run the CBF QP.
@@ -1835,7 +2303,7 @@ class ArticulationData:
                     break
                 qd_try = qd_cmd.clone()
                 qd_try[open_rows] = qd_cmd[open_rows] * keep
-                predicted = self._forward_command_cri(self._pose_after_command(q_in, qd_try), qd_try)
+                predicted = self._forward_command_cri(self._pose_for_sent_command(q_in, qd_try), qd_try)
                 if not isinstance(predicted, torch.Tensor):
                     break
                 ok = open_rows & (self._cri_row_peak(predicted, n) <= float(limit))
@@ -1852,7 +2320,7 @@ class ArticulationData:
             if bool(open_rows.any()):
                 qd_slow = qd_cmd.clone()
                 qd_slow[open_rows] = qd_cmd[open_rows] * float(scale)
-                slowed = self._forward_command_cri(self._pose_after_command(q_in, qd_slow), qd_slow)
+                slowed = self._forward_command_cri(self._pose_for_sent_command(q_in, qd_slow), qd_slow)
                 if isinstance(slowed, torch.Tensor):
                     slow_ok = open_rows & (self._cri_row_peak(slowed, n) <= float(limit))
                     stop = open_rows & ~slow_ok
@@ -1964,7 +2432,14 @@ class ArticulationData:
             judged_new = flat.reshape(judged.shape)
         return qd_new, judged_new
 
-    def apply_cri_filter(self, qd_rl: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def apply_cri_filter(
+        self,
+        qd_rl: torch.Tensor,
+        q_in: torch.Tensor | None = None,
+        q_start: torch.Tensor | None = None,
+        qd_start: torch.Tensor | None = None,
+        solver_enabled: bool | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """One ``run_cri_filter(q, qd_RL)`` per env step; store CRI for the next observation.
 
         Returns ``(cri_sent, delta, qd_cmd)``. With the filter on, every tick
@@ -1980,6 +2455,13 @@ class ArticulationData:
         ``run_cri_filter`` call. A second AtMotionState runs only when that field
         is absent. With the filter off the sent command is ``qd_RL`` and
         ``cri_next`` is still that next-pose forward.
+        A torque step passes ``q_in = q_end - qd_end * dt`` together with
+        the step's start state. ``q_end = q + qd_end * dt``, so ``q_in`` is the
+        current joint position and the library forward is ``CRI(q_end, qd_end)``.
+        ``solver_enabled=False`` leaves the library velocity QP off and stores
+        that end state. The acceleration CBF-QP is :meth:`project_acceleration_cbf`.
+        Rows whose velocity QP changes that end velocity store ``AtMotionState(q_sent, qd_sent)``
+        of the torque-step end state. That call is not a ``run_cri_filter``.
         The approach scale is one factor in ``[0.05, 1]`` on the shortened step,
         not a second search over the original policy velocity.
         Opt-in only via :meth:`enable_cri_filter_mode`. Other envs stay on AtMotionState.
@@ -1990,6 +2472,11 @@ class ArticulationData:
                 "Call enable_cri_filter_mode from JointPositionCriFilterAction; "
                 "other envs use AtMotionState via asset.data.CRI."
             )
+        if q_start is None or qd_start is None:
+            self._cri_accel_q_start = None
+            self._cri_accel_qd_start = None
+        else:
+            self._remember_accel_start(q_start, qd_start, qd_rl)
         if (
             self._cri_f_last_solve_timestamp == self._sim_timestamp
             and self._CRI_float.data is not None
@@ -1998,15 +2485,26 @@ class ArticulationData:
         ):
             return self._CRI_float.data, self._cri_filter_delta, self._cri_filter_qd_cmd
 
-        q_in, _ = self._cri_input_tensors()
-        if qd_rl.shape != q_in.shape:
-            raise ValueError(f"qd_RL shape {tuple(qd_rl.shape)} does not match CRI q shape {tuple(q_in.shape)}")
+        if q_in is None:
+            q_solve, _ = self._cri_input_tensors()
+        else:
+            q_solve = q_in.detach()
+            if q_solve.dtype != torch.float64:
+                q_solve = q_solve.to(dtype=torch.float64)
+            if not q_solve.is_contiguous():
+                q_solve = q_solve.contiguous()
+        if qd_rl.shape != q_solve.shape:
+            raise ValueError(f"qd_RL shape {tuple(qd_rl.shape)} does not match CRI q shape {tuple(q_solve.shape)}")
         qd_in = qd_rl if qd_rl.is_contiguous() else qd_rl.contiguous()
+        q_in = q_solve
 
         track_timing = os.environ.get("SFD_CRI_TIMING", "0") == "1"
         wall0 = time.perf_counter() if track_timing else 0.0
         try:
-            result = self.solver.run_cri_filter(q_in, self._cri_dll_qd(qd_in))
+            kwargs: dict = {}
+            if solver_enabled is not None:
+                kwargs["enabled"] = bool(solver_enabled)
+            result = self.solver.run_cri_filter(q_in, self._cri_dll_qd(qd_in), **kwargs)
         except Exception as exc:
             logger.warning("CRI filter failed; passthrough qd_RL. %s", exc)
             if (
@@ -2082,6 +2580,8 @@ class ArticulationData:
         qd_cmd = qd_cmd.to(dtype=qd_rl.dtype, device=qd_rl.device)
         if qd_cmd.shape != qd_rl.shape:
             qd_cmd = qd_cmd.reshape_as(qd_rl)
+        if solver_enabled is False:
+            qd_cmd = qd_rl
         # cri_next is CRI(q + qd_cmd * dt, qd_cmd) from the same run_cri_filter call.
         # AtMotionState remains the fallback for a library that does not export it,
         # and for play paths that change qd_cmd after the call.
@@ -2117,6 +2617,7 @@ class ArticulationData:
         else:
             self._cri_filter_q.copy_(q_in)
         self._store_cri_output_buffers(judged)
+        self._replace_changed_accel_cri(qd_rl, qd_cmd)
         self._CRI.timestamp = self._sim_timestamp
         self._clear_cri_dirty()
         return self._CRI_float.data, self._cri_filter_delta, qd_cmd
@@ -2297,9 +2798,11 @@ class ArticulationData:
     def cri_filter_pre(self) -> torch.Tensor:
         """Shared CRI cache. Does not solve.
 
-        The value is the prediction ``CRI(q + qd_cmd * dt, qd_cmd)`` of the
-        command that was sent. The current joint state is the previous
-        prediction, so it is not solved again. Reset / unread cache is zeros.
+        A velocity command stores ``CRI(q + qd_cmd * dt, qd_cmd)``. An
+        acceleration command stores ``CRI(q_sent, qd_sent)`` at the torque-step
+        end state ``q + qd_end * dt``. The current joint state is the
+        previous prediction, so it is not solved again. Reset / unread cache
+        is zeros.
         """
         if self._CRI_float.data is None:
             n = self._root_physx_view.count
@@ -2334,7 +2837,8 @@ class ArticulationData:
         Envs with near-zero joint velocity are forced to CRI=0 so post-reset obs/reward paths
         cannot keep a stale high CRI while ``qd`` is already cleared.
 
-        CRI-F: the stored prediction ``CRI(q + qd_cmd * dt, qd_cmd)``. This property
+        CRI-F: a velocity command stores ``CRI(q + qd_cmd * dt, qd_cmd)``. An
+        acceleration command stores ``CRI(q_sent, qd_sent)``. This property
         does not solve. Reset/first obs is 0.
         """
         if self._cri_f_obs:

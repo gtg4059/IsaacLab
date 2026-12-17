@@ -116,7 +116,7 @@ class JointVelocityCriFilterAction(JointVelocityAction):
         self._speed_limit = self._named_limit_row(cfg.joint_speed_limit)
         self._effort_limit = self._named_limit_row(cfg.joint_effort_limit)
         self._q_at_command: torch.Tensor | None = None
-        if cfg.commit_pose:
+        if cfg.commit_pose or os.environ.get("SFD_CRI_STEP_COMPARE"):
             self._install_pose_commit()
 
     def _named_limit_row(self, spec: dict[str, float] | None) -> torch.Tensor | None:
@@ -206,11 +206,12 @@ class JointVelocityCriFilterAction(JointVelocityAction):
         pos_phys = pos.clone() if cri_path else None
         vel_phys = vel.clone() if cri_path else None
         q_base, q_dll = self._dll_pose(q0, dt)
-        pos[:, self._joint_ids] = q_dll
-        vel[:, self._joint_ids] = self._qd_cmd
-        view.set_dof_positions(pos, indices=asset._ALL_INDICES)
-        view.set_dof_velocities(vel, indices=asset._ALL_INDICES)
-        self._env.sim.forward()
+        if self.cfg.commit_pose:
+            pos[:, self._joint_ids] = q_dll
+            vel[:, self._joint_ids] = self._qd_cmd
+            view.set_dof_positions(pos, indices=asset._ALL_INDICES)
+            view.set_dof_velocities(vel, indices=asset._ALL_INDICES)
+            self._env.sim.forward()
         self._append_step_compare(q_base, q_dll, q_phys, qd_phys, dt)
         if cri_path and pos_phys is not None and vel_phys is not None:
             self._append_cri_compare(pos_phys, vel_phys, cri_path, dt)
@@ -269,6 +270,66 @@ class JointVelocityCriFilterAction(JointVelocityAction):
                 f"{q_phys_l2:.9e},{q_phys_max:.9e},{qd_phys_l2:.9e},{qd_phys_max:.9e},"
                 f"{q_store_l2:.9e},{q_store_max:.9e},{qd_store_l2:.9e},{qd_store_max:.9e}\n"
             )
+        self._append_joint_compare(path, step, dt, q_dll, q_phys, qd, qd_phys)
+
+    def _append_joint_compare(
+        self,
+        path: str,
+        step: int,
+        dt: float,
+        q_pred: torch.Tensor,
+        q_sim: torch.Tensor,
+        qd_pred: torch.Tensor,
+        qd_sim: torch.Tensor,
+    ) -> None:
+        """Env 0, one row per joint. Simulation values are PhysX before the pose write.
+
+        Predicted acceleration is ``(qd_pred - qd_start) / dt`` when this action
+        stored the step's start velocity. The simulation acceleration is the
+        same difference with the PhysX velocity.
+        """
+        joint_path = str(path) + ".joints.csv"
+        names = list(self._joint_names)
+        q_p = q_pred[0].detach().reshape(-1).float().cpu()
+        q_s = q_sim[0].detach().reshape(-1).float().cpu()
+        qd_p = qd_pred[0].detach().reshape(-1).float().cpu()
+        qd_s = qd_sim[0].detach().reshape(-1).float().cpu()
+        n = min(q_p.numel(), q_s.numel(), qd_p.numel(), qd_s.numel(), len(names))
+        qd_start = getattr(self, "_qd_start", None)
+        qdd_p = None
+        qdd_s = None
+        if isinstance(qd_start, torch.Tensor) and qd_start.shape[0] >= 1:
+            step_dt = float(self._asset.data.cbf_dt()) if hasattr(self._asset.data, "cbf_dt") else float(dt)
+            if step_dt > 0.0:
+                origin = qd_start[0].detach().reshape(-1).float().cpu()
+                width = min(n, origin.numel())
+                qdd_p = (qd_p[:width] - origin[:width]) / step_dt
+                qdd_s = (qd_s[:width] - origin[:width]) / step_dt
+                n = width
+        new_file = not os.path.exists(joint_path)
+        with open(joint_path, "a", encoding="utf-8") as handle:
+            if new_file:
+                handle.write(
+                    "step,t_s,joint,q_pred_rad,q_sim_rad,q_err_rad,"
+                    "qd_pred_rad_s,qd_sim_rad_s,qd_err_rad_s,"
+                    "qdd_pred_rad_s2,qdd_sim_rad_s2,qdd_err_rad_s2\n"
+                )
+            t_s = step * float(dt)
+            for index in range(n):
+                q_err = float(q_p[index] - q_s[index])
+                qd_err = float(qd_p[index] - qd_s[index])
+                if qdd_p is None or qdd_s is None:
+                    qdd_pred_s, qdd_sim_s, qdd_err_s = "", "", ""
+                else:
+                    qdd_pred_s = f"{float(qdd_p[index]):.9e}"
+                    qdd_sim_s = f"{float(qdd_s[index]):.9e}"
+                    qdd_err_s = f"{float(qdd_p[index] - qdd_s[index]):.9e}"
+                handle.write(
+                    f"{step},{t_s:.6f},{names[index]},"
+                    f"{float(q_p[index]):.9e},{float(q_s[index]):.9e},{q_err:.9e},"
+                    f"{float(qd_p[index]):.9e},{float(qd_s[index]):.9e},{qd_err:.9e},"
+                    f"{qdd_pred_s},{qdd_sim_s},{qdd_err_s}\n"
+                )
 
     def _cri_peak(self, q: torch.Tensor, qd: torch.Tensor) -> float:
         """AtMotionState peak. Does not replace the stored certificate."""
@@ -308,7 +369,7 @@ class JointVelocityCriFilterAction(JointVelocityAction):
         if self._speed_limit is not None:
             qd_cmd = qd_cmd.clamp(-self._speed_limit, self._speed_limit)
             self._qd_cmd.copy_(qd_cmd)
-        if self.cfg.commit_pose:
+        if self.cfg.commit_pose or os.environ.get("SFD_CRI_STEP_COMPARE"):
             self._q_at_command = self._asset.data.joint_pos[:, self._joint_ids].clone()
         self._asset.set_joint_velocity_target(qd_cmd, joint_ids=self._joint_ids)
         if not self.cfg.match_dll_velocity:
@@ -438,6 +499,268 @@ class JointVelocityCriFilterActionCfg(JointVelocityActionCfg):
 
     joint_effort_limit: dict[str, float] | None = None
     """Per-joint torque cap in N·m applied to the coupling compensation. None leaves it uncapped."""
+
+
+class JointAccelerationCriFilterAction(JointVelocityCriFilterAction):
+    """Joint acceleration realized as inverse-dynamics torque.
+
+    The policy output is joint acceleration ``qdd`` in rad/s². The sent joint
+    command is the torque of that acceleration at the step-start state:
+
+    ``qd_end = clip(qd + qdd * dt, ±v_max)``
+    ``qdd_sent = (qd_end - qd) / dt``
+    ``tau = M(q) qdd_sent + C(q, qd) + G(q)``
+
+    PhysX integrates the updated velocity, so the certified end state is
+    ``q_end = q + qd_end * dt`` and ``qd_end``.     ``run_cri_filter`` is called
+    with the library velocity QP off, at ``q_dll = q`` and ``u = qd_end``,
+    so its forward is ``CRI(q_end, qd_end)``. When ``filter_enabled`` is on,
+    the CBF-QP decision variable is that torque. ``∂CRI/∂τ`` is a forward
+    difference of ``AtMotionState`` through ``qdd = M^{-1}(τ - C - G)``, and
+    the minimum-norm change of ``τ`` stays inside the torque box.
+    ``commit_pose`` writes the end velocity of the sent torque and ``q_end``.
+    """
+
+    cfg: "JointAccelerationCriFilterActionCfg"
+
+    def __init__(self, cfg: "JointAccelerationCriFilterActionCfg", env: ManagerBasedEnv):
+        super().__init__(cfg, env)
+        self._q_start: torch.Tensor | None = None
+        self._qd_start: torch.Tensor | None = None
+        self._tau_cmd: torch.Tensor | None = None
+
+    def _integrate_acceleration(
+        self, qdd: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """End velocity, DLL position, and the start state of this step.
+
+        Joints outside this action keep their current velocity, so their
+        contribution to the DLL state is a constant-velocity step.
+        """
+        data = self._asset.data
+        q_f64, qd_f64 = data._cri_input_tensors()
+        dt = float(data.cbf_dt())
+        ids = self._joint_ids
+        q_j = q_f64[:, ids].detach().clone()
+        qd_j = qd_f64[:, ids].detach().clone()
+        qd_end = qd_j + qdd.to(dtype=torch.float64) * dt
+        if self._speed_limit is not None:
+            limit = self._speed_limit.to(dtype=qd_end.dtype)
+            qd_end = qd_end.clamp(-limit, limit)
+        qd_end = qd_end.to(dtype=torch.float32)
+        qd_used = qd_end.to(dtype=torch.float64)
+        # Torque step: the solver advances the angle by the updated velocity.
+        q_end = q_j + qd_used * dt
+        q_dll_j = q_end - qd_used * dt
+
+        q_dll = q_f64.detach().clone()
+        qd_rl = qd_f64.detach().to(dtype=torch.float32).clone()
+        q_start = q_f64.detach().clone()
+        qd_start = qd_f64.detach().clone()
+        q_dll[:, ids] = q_dll_j
+        qd_rl[:, ids] = qd_end
+        self._q_start = q_j
+        self._qd_start = qd_j
+        return q_dll, qd_rl, q_start, qd_start
+
+    def _controlled_columns(self, n_dof: int) -> torch.Tensor:
+        """Joint indices this action commands. A full-arm action is every column."""
+        ids = self._joint_ids
+        if isinstance(ids, slice):
+            return torch.arange(n_dof, device=self.device)
+        return torch.as_tensor(list(ids), device=self.device, dtype=torch.long)
+
+    def _full_speed_limit(self, n_dof: int) -> torch.Tensor | None:
+        """Speed box on the full articulation. Joints this action does not command stay open."""
+        if self._speed_limit is None:
+            return None
+        if int(self._speed_limit.shape[-1]) == n_dof:
+            return self._speed_limit
+        limit = torch.full((1, n_dof), float("inf"), device=self.device, dtype=self._speed_limit.dtype)
+        limit[:, self._joint_ids] = self._speed_limit
+        return limit
+
+    def _full_effort_limit(self, n_dof: int) -> torch.Tensor | None:
+        """Torque box on the full articulation. Joints this action does not command stay open."""
+        if self._effort_limit is None:
+            limits = self._asset.data.joint_effort_limits
+            if not isinstance(limits, torch.Tensor) or int(limits.shape[-1]) < n_dof:
+                return None
+            return limits[:1, :n_dof].abs()
+        if int(self._effort_limit.shape[-1]) == n_dof:
+            return self._effort_limit
+        limit = torch.full((1, n_dof), float("inf"), device=self.device, dtype=self._effort_limit.dtype)
+        limit[:, self._joint_ids] = self._effort_limit
+        return limit
+
+    def _retarget_scaled_torque(
+        self,
+        qd_before: torch.Tensor,
+        qd_cmd: torch.Tensor,
+        qd_start: torch.Tensor,
+        tau: torch.Tensor,
+    ) -> torch.Tensor:
+        """Inverse dynamics of an end velocity the 0.1 cut replaced, inside the torque box."""
+        changed = ~torch.isclose(qd_cmd, qd_before, rtol=1.0e-4, atol=1.0e-5).all(dim=-1)
+        if not bool(changed.any()):
+            return tau
+        dt = float(self._asset.data.cbf_dt())
+        qdd = (qd_cmd.to(dtype=qd_start.dtype) - qd_start) / dt
+        mass, bias = self._asset.data._cbf_mass_bias(int(qdd.shape[-1]), qdd)
+        rebuilt = bias + torch.bmm(mass, qdd.unsqueeze(-1)).squeeze(-1)
+        lower, upper = self._asset.data._torque_box(int(qdd.shape[-1]), self._full_effort_limit(int(qdd.shape[-1])), rebuilt)
+        rebuilt = torch.maximum(torch.minimum(rebuilt, upper), lower)
+        return torch.where(changed.unsqueeze(-1), rebuilt, tau)
+
+    def process_actions(self, actions: torch.Tensor):
+        super(JointVelocityCriFilterAction, self).process_actions(actions)
+        enabled = bool(self.cfg.filter_enabled)
+        self._tau_cmd = None
+        # The library QP decides a joint velocity. This action keeps that QP off
+        # and solves the same level set in joint torque.
+        if bool(self._asset.data.cri_filter_enabled):
+            self._asset.data.set_cri_filter_enabled(False)
+        q_dll, qd_rl, q_start, qd_start = self._integrate_acceleration(self._processed_actions)
+        cri_pre, delta, qd_cmd = self._asset.data.apply_cri_filter(
+            qd_rl,
+            q_in=q_dll,
+            q_start=q_start,
+            qd_start=qd_start,
+            solver_enabled=False,
+        )
+        if enabled:
+            n_dof = int(q_start.shape[-1])
+            qdd = torch.zeros(self.num_envs, n_dof, device=self.device, dtype=torch.float64)
+            qdd[:, self._joint_ids] = self._processed_actions.to(dtype=torch.float64)
+            qd_cmd, tau = self._asset.data.project_torque_cbf(
+                q_start,
+                qd_start,
+                qdd,
+                self._controlled_columns(n_dof),
+                self._full_speed_limit(n_dof),
+                self._full_effort_limit(n_dof),
+                float(self.cfg.cri_limit),
+            )
+            qd_before = qd_cmd
+            delta = torch.linalg.norm((qd_cmd - qd_rl).reshape(qd_rl.shape[0], -1), dim=-1)
+            cri_stored = self._asset.data._CRI_float.data
+            if isinstance(cri_stored, torch.Tensor):
+                cri_pre = cri_stored
+        if enabled and bool(self.cfg.hard_scale_check):
+            cri_pre, qd_cmd = self._asset.data.recheck_hard_scaled_cri(
+                qd_cmd,
+                limit=float(self.cfg.cri_limit),
+                recompute=bool(self.cfg.hard_scale_recompute),
+            )
+            if bool(self.cfg.hard_scale_recompute):
+                delta = torch.linalg.norm((qd_cmd - qd_rl).reshape(qd_rl.shape[0], -1), dim=-1)
+            tau = self._retarget_scaled_torque(qd_before, qd_cmd, qd_start, tau)
+        else:
+            self._asset.data._write_hard_scaled_rows(
+                torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+            )
+        self._qd_cmd.copy_(qd_cmd[:, self._joint_ids].to(dtype=self._qd_cmd.dtype))
+        if enabled:
+            self._tau_cmd = tau[:, self._joint_ids].to(dtype=self._qd_cmd.dtype)
+        self._last_cbf_alpha = float(self._asset.data.cri_filter_cbf_alpha)
+        self._last_approach_limit = float(self._asset.data.cri_filter_approach_limit)
+
+        self._ep_count += 1.0
+        cri_max = cri_pre.amax(dim=-1) if cri_pre.dim() > 1 else cri_pre
+        if cri_max.dim() > 1:
+            cri_max = cri_max.amax(dim=-1)
+        self._ep_max_cri_pre = torch.maximum(self._ep_max_cri_pre, cri_max.to(dtype=self._ep_max_cri_pre.dtype))
+        delta = delta.to(dtype=self._ep_delta_sum.dtype)
+        self._ep_delta_sum += delta
+        self._ep_delta_max = torch.maximum(self._ep_delta_max, delta)
+        self._prev_entry_rollback.zero_()
+        _mark_filtered_cri_over(
+            self._env,
+            torch.zeros(self.num_envs, dtype=torch.bool, device=self.device),
+            torch.zeros(self.num_envs, device=self.device),
+        )
+
+    def _dll_pose(self, q0: torch.Tensor, dt: float) -> tuple[torch.Tensor, torch.Tensor]:
+        """End pose ``q + qd_sent * dt`` of the sent torque step.
+
+        ``dt`` from the physics step is not the certificate step.
+        :meth:`~isaaclab.assets.articulation.articulation_data.ArticulationData.cbf_dt`
+        is the step the DLL received. ``qd_sent`` already includes the start velocity.
+        """
+        del dt
+        q_start = self._q_start
+        qd_start = self._qd_start
+        if q_start is None or qd_start is None or q_start.shape != q0.shape:
+            return super()._dll_pose(q0, float(self._asset.data.cbf_dt()))
+        step = float(self._asset.data.cbf_dt())
+        qd_end = self._qd_cmd.to(dtype=q_start.dtype)
+        q_sent = q_start + qd_end * step
+        return q_start.to(dtype=q0.dtype), q_sent.to(dtype=q0.dtype)
+
+    def _torque_for_sent_acceleration(self) -> torch.Tensor:
+        """Inverse-dynamics torque of the sent end velocity, one row per articulation DOF.
+
+        Commanded joints use ``qdd = (qd_end - qd_start) / dt``. Other joints stay at
+        zero acceleration. ``M``, ``C``, and ``G`` are read at the step-start state.
+        """
+        n = int(self._asset.num_joints)
+        qdd = torch.zeros(self.num_envs, n, device=self.device, dtype=torch.float32)
+        qd_start = self._qd_start
+        dt = float(self._asset.data.cbf_dt())
+        if isinstance(qd_start, torch.Tensor) and dt > 0.0:
+            qdd[:, self._joint_ids] = (self._qd_cmd - qd_start.to(dtype=self._qd_cmd.dtype)) / dt
+        view = self._asset.root_physx_view
+        mass = view.get_generalized_mass_matrices().to(device=qdd.device, dtype=qdd.dtype)
+        coriolis = view.get_coriolis_and_centrifugal_compensation_forces().to(device=qdd.device, dtype=qdd.dtype)
+        gravity = view.get_gravity_compensation_forces().to(device=qdd.device, dtype=qdd.dtype)
+        if mass.shape[-1] < n or coriolis.shape[-1] < n or gravity.shape[-1] < n:
+            raise RuntimeError(
+                f"inverse dynamics DOF {n} does not match mass {tuple(mass.shape)} "
+                f"coriolis {tuple(coriolis.shape)} gravity {tuple(gravity.shape)}"
+            )
+        # The joint block is the leading DOF block, as in the ITS measurement.
+        mass = mass[:, :n, :n]
+        coriolis = coriolis[:, :n]
+        gravity = gravity[:, :n]
+        return torch.bmm(mass, qdd.unsqueeze(-1)).squeeze(-1) + coriolis + gravity
+
+    def apply_actions(self):
+        """Send the CBF torque, or the inverse dynamics of the end velocity when the filter is off."""
+        qd_cmd = self._qd_cmd
+        if self._speed_limit is not None:
+            qd_cmd = qd_cmd.clamp(-self._speed_limit, self._speed_limit)
+            self._qd_cmd.copy_(qd_cmd)
+        if self.cfg.commit_pose or os.environ.get("SFD_CRI_STEP_COMPARE"):
+            self._q_at_command = self._asset.data.joint_pos[:, self._joint_ids].clone()
+        if self._tau_cmd is not None:
+            effort = self._tau_cmd
+        else:
+            effort = self._torque_for_sent_acceleration()[:, self._joint_ids]
+            if self._effort_limit is not None:
+                effort = effort.clamp(-self._effort_limit, self._effort_limit)
+        self._asset.set_joint_effort_target(effort, joint_ids=self._joint_ids)
+
+    def reset(self, env_ids: Sequence[int] | None = None) -> dict[str, torch.Tensor]:
+        extras = super().reset(env_ids)
+        self._q_start = None
+        self._qd_start = None
+        self._tau_cmd = None
+        return extras
+
+
+@configclass
+class JointAccelerationCriFilterActionCfg(JointVelocityCriFilterActionCfg):
+    """Configuration for :class:`JointAccelerationCriFilterAction`.
+
+    ``scale`` is rad/s². ``30`` changes joint speed by the previous velocity
+    scale, 2 rad/s, in one 1/15 s step. ``use_default_offset`` stays false so
+    a default joint velocity is not added to the acceleration.
+    """
+
+    class_type: type[ActionTerm] = JointAccelerationCriFilterAction
+
+    use_default_offset: bool = False
+    """Keep the acceleration offset at zero. A default joint velocity is a different unit."""
 
 
 class JointPositionCriFilterAction(RelativeJointPositionAction):

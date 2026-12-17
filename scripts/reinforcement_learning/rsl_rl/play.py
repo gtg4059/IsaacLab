@@ -1329,7 +1329,14 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
                 policy.reset(dones)
             else:
                 policy_nn.reset(dones)
-        if args_cli.video or cri_log_path or motion_path or clip_marks or trace_episodes:
+        if (
+            args_cli.video
+            or cri_log_path
+            or motion_path
+            or clip_marks
+            or trace_episodes
+            or os.environ.get("SFD_CRI_STEP_COMPARE")
+        ):
             timestep += 1
             if clip_marks:
                 active = [
