@@ -475,7 +475,7 @@ def apply_cri_f(cfg, *, joint_names: list[str], ee_body: str, arm_links: list[st
     cfg.actions.arm_action = mdp.JointAccelerationCriFilterActionCfg(
         asset_name="robot",
         joint_names=list(joint_names),
-        scale=30.0,
+        scale=7.5,
         use_default_offset=False,
         cri_limit=0.96,
         realized_cri_limit=0.96,

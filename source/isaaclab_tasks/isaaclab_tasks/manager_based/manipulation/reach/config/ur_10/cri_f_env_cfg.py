@@ -146,7 +146,11 @@ class UR10CRIFReachEnvCfg(CRIFReachEnvCfg):
                 rigid_props=UR10_CFG.spawn.rigid_props.replace(disable_gravity=True),
                 articulation_props=UR10_CFG.spawn.articulation_props.replace(
                     enabled_self_collisions=False,
-                    solver_velocity_iteration_count=1,
+                    # One velocity iteration left the wrist acceleration off the
+                    # inverse-dynamics step. Eight iterations close that chain,
+                    # the ±2π stop, and the joint speed cap inside this 1/15 s step.
+                    solver_position_iteration_count=4,
+                    solver_velocity_iteration_count=8,
                 ),
             ),
             actuators={

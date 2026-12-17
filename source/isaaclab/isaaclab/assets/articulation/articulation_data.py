@@ -61,15 +61,21 @@ def torque_cbf_delta(
     bound is left out of the step when the correction would leave the box.
     The returned change keeps ``tau + delta`` inside ``[lower, upper]``.
     """
-    delta = cri.new_zeros(cri.shape[0], jac.shape[-1])
-    rows = torch.arange(cri.shape[0], device=cri.device)
-    lower = lower.to(device=tau.device, dtype=tau.dtype)
-    upper = upper.to(device=tau.device, dtype=tau.dtype)
+    # The box projection below promotes ``delta`` to ``tau``'s dtype. The
+    # Jacobian is built in the certificate dtype, so the level-set step uses
+    # ``tau``'s dtype for every pass.
+    work = tau.dtype
+    cri_w = cri.to(device=tau.device, dtype=work)
+    jac_w = jac.to(device=tau.device, dtype=work)
+    delta = cri_w.new_zeros(cri_w.shape[0], jac_w.shape[-1])
+    rows = torch.arange(cri_w.shape[0], device=cri_w.device)
+    lower = lower.to(device=tau.device, dtype=work)
+    upper = upper.to(device=tau.device, dtype=work)
     for _ in range(int(passes)):
-        pred = cri + torch.einsum("npj,nj->np", jac, delta)
+        pred = cri_w + torch.einsum("npj,nj->np", jac_w, delta)
         excess = pred - float(limit)
         worst, index = excess.max(dim=-1)
-        gradient = jac[rows, index]
+        gradient = jac_w[rows, index]
         held = tau + delta
         # The correcting step is ``-(excess / ||g||^2) g``, so a positive
         # component of ``g`` decreases that joint's torque.
