@@ -509,11 +509,12 @@ def hold_steps_by_step(
 
 
 class expert_bc_release_curriculum(ManagerTermBase):
-    """Zero the expert loss weight at ``switch_step``.
+    """Drop the expert loss floor at ``switch_step``.
 
-    Before that step the reach-time schedule keeps ``expert_lambda_max`` and
-    ``expert_lambda_min``. At the step and after, both are 0, so the expert
-    action term adds nothing. A resumed run applies the same step through
+    ``expert_lambda_max`` stays at the value set on the command, so a flat
+    0.5 weight is unchanged until this step. At the step and after,
+    ``expert_lambda_min`` is 0 and the reach-time schedule can fall below
+    that cap. A resumed run applies the same step through
     ``common_step_counter``.
     """
 
@@ -529,14 +530,6 @@ class expert_bc_release_curriculum(ManagerTermBase):
             return None
         return command
 
-    def _zero(self, command) -> None:
-        command.cfg.expert_lambda_max = 0.0
-        command.cfg.expert_lambda_min = 0.0
-        command.lambda_value = 0.0
-        metrics = getattr(command, "metrics", None)
-        if metrics is not None and "expert_lambda" in metrics:
-            metrics["expert_lambda"][:] = 0.0
-
     def __call__(
         self,
         env: ManagerBasedRLEnv,
@@ -550,9 +543,9 @@ class expert_bc_release_curriculum(ManagerTermBase):
             return 0.0
         if int(env.common_step_counter) < self._switch_step:
             return 1.0
-        self._zero(command)
+        command.cfg.expert_lambda_min = 0.0
         if not self._announced:
-            print(f"[INFO] Expert BC off from step {self._switch_step}.")
+            print(f"[INFO] Expert BC floor off from step {self._switch_step}.")
             self._announced = True
         return 0.0
 

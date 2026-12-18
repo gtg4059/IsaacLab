@@ -375,9 +375,8 @@ class CRIFCurriculumCfg:
     redrawn inside the episode. The filter turns on at ``_FILTER_ON_STEP``, and
     the pose-tracking penalties go to 0. ``action_rate`` goes to 0, and a 10%
     step pays −1. ``ovf_rewind_bonus`` is −0.02, then −20, then 0.
-    ``is_alive`` is 0, then −2, then −4. The expert loss weight stays on the
-    reach-time schedule until ``_EXPERT_BC_OFF_STEP``, then both expert
-    weights become 0.
+    ``is_alive`` is 0, then −2, then −4. The expert loss weight is a flat
+    0.5 until a curriculum sets ``expert_lambda_min`` to 0.
     """
 
     # −0.02 until iteration 4000, −20 until the filter turns on, then 0.
@@ -472,14 +471,14 @@ class CRIFCurriculumCfg:
             },
         },
     )
-    # Reach-time schedule until this step, then expert λ is 0.
-    expert_bc_release = CurrTerm(
-        func=mdp.expert_bc_release_curriculum,
-        params={
-            "switch_step": 48 * 18000,
-            "command_name": "ee_pose",
-        },
-    )
+    # At this step the expert floor becomes 0. The 0.5 cap stays.
+    # expert_bc_release = CurrTerm(
+    #     func=mdp.expert_bc_release_curriculum,
+    #     params={
+    #         "switch_step": 48 * 18000,
+    #         "command_name": "ee_pose",
+    #     },
+    # )
 
 
 def apply_cri_f(cfg, *, joint_names: list[str], ee_body: str, arm_links: list[str] | tuple[str, ...]) -> None:

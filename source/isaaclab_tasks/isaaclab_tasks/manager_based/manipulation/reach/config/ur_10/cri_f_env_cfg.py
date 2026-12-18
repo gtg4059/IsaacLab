@@ -220,7 +220,10 @@ class UR10CRIFReachEnvCfg(CRIFReachEnvCfg):
             params={"asset_cfg": SceneEntityCfg("robot"), "limit_rad": position_stop},
         )
         self.commands.ee_pose = _with_spline_expert(self.commands.ee_pose, 0.50)
-        self.commands.ee_pose.expert_lambda_min = 0.05
+        # Flat 0.5. The reach-time schedule cannot move it while min equals max.
+        # The curriculum changes expert_lambda_min, the floor, on its own step.
+        self.commands.ee_pose.expert_lambda_max = 0.5
+        self.commands.ee_pose.expert_lambda_min = 0.5
 
 
 @configclass
