@@ -508,6 +508,55 @@ def hold_steps_by_step(
     return int(min(final, initial + stages * int(increment)))
 
 
+class expert_bc_release_curriculum(ManagerTermBase):
+    """Zero the expert loss weight at ``switch_step``.
+
+    Before that step the reach-time schedule keeps ``expert_lambda_max`` and
+    ``expert_lambda_min``. At the step and after, both are 0, so the expert
+    action term adds nothing. A resumed run applies the same step through
+    ``common_step_counter``.
+    """
+
+    def __init__(self, cfg: CurriculumTermCfg, env: ManagerBasedRLEnv):
+        super().__init__(cfg, env)
+        self._switch_step = int(cfg.params["switch_step"])
+        self._command_name = str(cfg.params.get("command_name", "ee_pose"))
+        self._announced = False
+
+    def _spline_command(self):
+        command = self._env.command_manager.get_term(self._command_name)
+        if not hasattr(command, "refresh_lambda"):
+            return None
+        return command
+
+    def _zero(self, command) -> None:
+        command.cfg.expert_lambda_max = 0.0
+        command.cfg.expert_lambda_min = 0.0
+        command.lambda_value = 0.0
+        metrics = getattr(command, "metrics", None)
+        if metrics is not None and "expert_lambda" in metrics:
+            metrics["expert_lambda"][:] = 0.0
+
+    def __call__(
+        self,
+        env: ManagerBasedRLEnv,
+        env_ids: Sequence[int],
+        switch_step: int,
+        command_name: str = "ee_pose",
+    ) -> float:
+        del switch_step, command_name
+        command = self._spline_command()
+        if command is None:
+            return 0.0
+        if int(env.common_step_counter) < self._switch_step:
+            return 1.0
+        self._zero(command)
+        if not self._announced:
+            print(f"[INFO] Expert BC off from step {self._switch_step}.")
+            self._announced = True
+        return 0.0
+
+
 def termination_penalty_weight_by_step(
     env: ManagerBasedRLEnv,
     env_ids: Sequence[int],

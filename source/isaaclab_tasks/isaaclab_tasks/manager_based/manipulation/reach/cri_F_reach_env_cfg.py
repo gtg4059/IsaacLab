@@ -375,7 +375,9 @@ class CRIFCurriculumCfg:
     redrawn inside the episode. The filter turns on at ``_FILTER_ON_STEP``, and
     the pose-tracking penalties go to 0. ``action_rate`` goes to 0, and a 10%
     step pays −1. ``ovf_rewind_bonus`` is −0.02, then −20, then 0.
-    ``is_alive`` is 0, then −2, then −4.
+    ``is_alive`` is 0, then −2, then −4. The expert loss weight stays on the
+    reach-time schedule until ``_EXPERT_BC_OFF_STEP``, then both expert
+    weights become 0.
     """
 
     # −0.02 until iteration 4000, −20 until the filter turns on, then 0.
@@ -468,6 +470,14 @@ class CRIFCurriculumCfg:
                 "mid_weight": -2.0,
                 "final_weight": -4.0,
             },
+        },
+    )
+    # Reach-time schedule until this step, then expert λ is 0.
+    expert_bc_release = CurrTerm(
+        func=mdp.expert_bc_release_curriculum,
+        params={
+            "switch_step": 48 * 18000,
+            "command_name": "ee_pose",
         },
     )
 
