@@ -5,6 +5,7 @@
 
 """UR10 CRI-F reach. Robot, command ranges, and the IK start live here."""
 
+import dataclasses
 import math
 import os
 
@@ -40,6 +41,14 @@ _UR10_ARM_JOINTS: tuple[str, ...] = (
 # False: the joint-offset ranges in _UR10_JOINT_POSITION_RANGE.
 # UR10_START_IK=0 or 1 overrides this for a single process.
 _UR10_START_IK = True
+
+
+def _with_spline_expert(src, fraction: float):
+    """Copy the polar command and turn on the short-spline slice."""
+    kwargs = {
+        field.name: getattr(src, field.name) for field in dataclasses.fields(src) if field.name != "class_type"
+    }
+    return mdp.SplineExpertPoseCommandCfg(expert_fraction=fraction, **kwargs)
 
 
 def _analysis_velocity_multiple() -> float:
@@ -210,6 +219,7 @@ class UR10CRIFReachEnvCfg(CRIFReachEnvCfg):
             mode="startup",
             params={"asset_cfg": SceneEntityCfg("robot"), "limit_rad": position_stop},
         )
+        self.commands.ee_pose = _with_spline_expert(self.commands.ee_pose, 0.25)
 
 
 @configclass
@@ -223,4 +233,5 @@ class UR10CRIFReachEnvCfg_PLAY(UR10CRIFReachEnvCfg):
         self.viewer.eye = (4.5, 4.5, 4.5)
         self.observations.policy.enable_corruption = False
         self.commands.ee_pose.debug_vis = True
+        self.commands.ee_pose.expert_fraction = 0.0
         apply_cri_f_play(self)

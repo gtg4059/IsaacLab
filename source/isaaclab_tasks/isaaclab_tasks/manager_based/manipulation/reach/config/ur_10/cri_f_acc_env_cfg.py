@@ -30,6 +30,7 @@ class UR10CRIFAccReachEnvCfg(UR10CRIFReachEnvCfg):
         super().__post_init__()
         self.actions.arm_action.match_dll_velocity = False
         self.actions.arm_action.commit_pose = False
+        self.commands.ee_pose.expert_fraction = 0.0
 
 
 @configclass

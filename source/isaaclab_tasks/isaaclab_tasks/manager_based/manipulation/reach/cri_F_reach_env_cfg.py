@@ -191,7 +191,19 @@ class CRIFObservationsCfg:
             self.concatenate_terms = True
             self.history_length = 5
 
+    @configclass
+    class ExpertCfg(ObsGroup):
+        """Spline command and mask. The actor and the critic do not read this group."""
+
+        target = ObsTerm(func=mdp.spline_expert_target, params={"command_name": "ee_pose"})
+
+        def __post_init__(self):
+            self.enable_corruption = False
+            self.concatenate_terms = True
+            self.history_length = 0
+
     policy: PolicyCfg = PolicyCfg()
+    expert: ExpertCfg = ExpertCfg()
 
 
 @configclass

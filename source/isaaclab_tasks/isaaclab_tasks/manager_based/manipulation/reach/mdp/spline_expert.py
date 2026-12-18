@@ -1,0 +1,311 @@
+# Copyright (c) 2022-2026, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
+# All rights reserved.
+#
+# SPDX-License-Identifier: BSD-3-Clause
+
+"""Mix short c-spline reaches into the polar pose command.
+
+A fraction of the resets that draw a new target spawn the arm at a spline
+start and set the target to that spline's end pose. Timeout and OVF keep
+the target and put the arm back at that start. The expert acceleration is
+exposed as an observation group the actor does not read.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from typing import TYPE_CHECKING
+
+import torch
+
+from isaaclab.envs.mdp.commands.commands_cfg import UniformPoseTrigCommandCfg
+from isaaclab.envs.mdp.commands.pose_command import UniformPoseTrigCommand
+from isaaclab.utils import configclass
+from isaaclab.utils.math import quat_unique, subtract_frame_transforms
+
+from isaaclab_tasks.manager_based.manipulation.reach.spline_expert_table import expert_lambda, load_table
+
+if TYPE_CHECKING:
+    from isaaclab.envs import ManagerBasedEnv
+
+_ARM_JOINTS = (
+    "shoulder_pan_joint",
+    "shoulder_lift_joint",
+    "elbow_joint",
+    "wrist_1_joint",
+    "wrist_2_joint",
+    "wrist_3_joint",
+)
+
+
+class SplineExpertPoseCommand(UniformPoseTrigCommand):
+    """Polar pose command with a short-spline expert slice."""
+
+    cfg: SplineExpertPoseCommandCfg
+
+    def __init__(self, cfg: SplineExpertPoseCommandCfg, env: ManagerBasedEnv):
+        super().__init__(cfg, env)
+        self.lambda_value = float(cfg.expert_lambda_max)
+        self.ratio_value = float(cfg.expert_r_ref)
+        self.num_paths = 0
+        self._actions = None
+        self._goals_ready = False
+        self._scale_checked = False
+        fraction = float(cfg.expert_fraction)
+        if fraction <= 0.0:
+            return
+        table = load_table()
+        device = self.device
+        self._q0 = torch.as_tensor(table["q0"], device=device, dtype=torch.float32)
+        self._qd0 = torch.as_tensor(table["qd0"], device=device, dtype=torch.float32)
+        self._q_final = torch.as_tensor(table["q_final"], device=device, dtype=torch.float32)
+        self._actions = torch.as_tensor(table["actions"], device=device, dtype=torch.float32)
+        self._lengths = torch.as_tensor(table["lengths"], device=device, dtype=torch.long)
+        self._times = torch.as_tensor(table["times"], device=device, dtype=torch.float32)
+        self._action_scale = float(table["action_scale"])
+        self._step_dt = float(table["step_dt"])
+        self.num_paths = int(self._q0.shape[0])
+        names = tuple(cfg.expert_joint_names)
+        joint_ids, resolved = self.robot.find_joints(list(names), preserve_order=True)
+        if len(joint_ids) != len(names) or self._q0.shape[-1] != len(names):
+            raise RuntimeError(f"Expert joints {names} resolved to {resolved}.")
+        self._arm_ids = torch.tensor(joint_ids, device=device, dtype=torch.long)
+        self.path_id = torch.full((self.num_envs,), -1, device=device, dtype=torch.long)
+        self.spline_step = torch.zeros(self.num_envs, device=device, dtype=torch.long)
+        window = int(cfg.expert_window)
+        self._ratios = torch.zeros(window, device=device)
+        self._ratio_n = 0
+        self._ratio_i = 0
+        self.metrics["expert_lambda"] = torch.full((self.num_envs,), self.lambda_value, device=device)
+        self.metrics["expert_ratio"] = torch.full((self.num_envs,), self.ratio_value, device=device)
+        print(f"[INFO] Spline expert: {self.num_paths} paths, fraction {fraction:.2f}.")
+
+    def reset(self, env_ids: Sequence[int] | None = None) -> dict[str, float]:
+        env_ids_t = self._env_ids(env_ids)
+        self._record_success_ratios(env_ids_t)
+        # Timeout and OVF keep the command. Read that before the parent reset clears timers.
+        if self._actions is not None and self.cfg.keep_command_until_success:
+            keep = self._keep_failed_command(env_ids_t)
+        else:
+            keep = None
+        extras = super().reset(env_ids)
+        if self._actions is None:
+            return extras
+        if keep is not None and bool(keep.any()):
+            self._restore_kept(env_ids_t[keep])
+        self.spline_step[env_ids_t] = 0
+        self._env.sim.forward()
+        self.robot.update(self._env.physics_dt)
+        extras["expert_lambda"] = self.lambda_value
+        extras["expert_ratio"] = self.ratio_value
+        return extras
+
+    def _resample_command(self, env_ids: Sequence[int]):
+        super()._resample_command(env_ids)
+        if self._actions is None:
+            return
+        # The first sample is this timer, not a reset. Later samples also come through here.
+        self._check_scale()
+        self._ensure_goals()
+        self._assign_new(self._env_ids(env_ids))
+        self._env.sim.forward()
+        self.robot.update(self._env.physics_dt)
+
+    def advance_spline_step(self) -> None:
+        """Count one environment step on envs that still follow a spline."""
+        if self._actions is None:
+            return
+        active = self.path_id >= 0
+        self.spline_step[active] += 1
+
+    def pack_expert_obs(self) -> torch.Tensor:
+        """Expert command and a mask, ``(num_envs, 7)``. The mask is the last column."""
+        if self._actions is None:
+            return torch.zeros(self.num_envs, 7, device=self.device)
+        out = torch.zeros(self.num_envs, self._actions.shape[-1] + 1, device=self.device)
+        active = self.path_id >= 0
+        if not bool(active.any()):
+            return out
+        index = self.path_id[active]
+        step = self.spline_step[active]
+        valid = step < self._lengths[index]
+        step_c = step.clamp(min=0, max=self._actions.shape[1] - 1)
+        command = self._actions[index, step_c]
+        command = torch.where(valid.unsqueeze(-1), command, torch.zeros_like(command))
+        out[active, :-1] = command
+        out[active, -1] = valid.to(dtype=out.dtype)
+        return out
+
+    def refresh_lambda(self) -> tuple[float, float]:
+        """Median reach-time ratio over the stored window, then the expert weight."""
+        if self._actions is None or self._ratio_n <= 0:
+            self.lambda_value = float(self.cfg.expert_lambda_max)
+            self.ratio_value = float(self.cfg.expert_r_ref)
+            return self.lambda_value, self.ratio_value
+        sample = self._ratios if self._ratio_n >= self._ratios.shape[0] else self._ratios[: self._ratio_n]
+        ratio = float(sample.median())
+        lam = expert_lambda(ratio, float(self.cfg.expert_r_ref), float(self.cfg.expert_lambda_max))
+        self.lambda_value = lam
+        self.ratio_value = ratio
+        return lam, ratio
+
+    def _update_metrics(self):
+        super()._update_metrics()
+        if "expert_lambda" not in self.metrics:
+            return
+        self.metrics["expert_lambda"][:] = self.lambda_value
+        self.metrics["expert_ratio"][:] = self.ratio_value
+
+    def _env_ids(self, env_ids: Sequence[int] | None) -> torch.Tensor:
+        if env_ids is None or isinstance(env_ids, slice):
+            return torch.arange(self.num_envs, device=self.device)
+        if isinstance(env_ids, torch.Tensor):
+            return env_ids.to(device=self.device, dtype=torch.long)
+        return torch.as_tensor(env_ids, device=self.device, dtype=torch.long)
+
+    def _record_success_ratios(self, env_ids: torch.Tensor) -> None:
+        if self._actions is None or env_ids.numel() == 0:
+            return
+        term = getattr(self._env, "termination_manager", None)
+        names = getattr(term, "active_terms", None)
+        if term is None or names is None or "reach_success" not in names:
+            return
+        if not term.get_term_cfg("reach_success").params.get("enabled", True):
+            return
+        success = term.get_term("reach_success")[env_ids]
+        index = self.path_id[env_ids]
+        steps = self._env.episode_length_buf[env_ids]
+        select = success & (index >= 0) & (steps > 0)
+        if not bool(select.any()):
+            return
+        duration = steps[select].to(dtype=torch.float32) * float(self._env.step_dt)
+        ratio = duration / self._times[index[select]].clamp(min=1.0e-6)
+        self._push_ratios(ratio)
+
+    def _push_ratios(self, ratio: torch.Tensor) -> None:
+        values = ratio.detach().flatten()
+        window = int(self._ratios.shape[0])
+        if values.numel() >= window:
+            self._ratios.copy_(values[-window:])
+            self._ratio_n = window
+            self._ratio_i = 0
+            return
+        slots = (torch.arange(values.numel(), device=self.device) + self._ratio_i) % window
+        self._ratios[slots] = values
+        self._ratio_i = int((self._ratio_i + values.numel()) % window)
+        self._ratio_n = min(window, self._ratio_n + int(values.numel()))
+
+    def _assign_new(self, env_ids: torch.Tensor) -> None:
+        if env_ids.numel() == 0:
+            return
+        self.path_id[env_ids] = -1
+        self.spline_step[env_ids] = 0
+        pick = torch.rand(env_ids.numel(), device=self.device) < float(self.cfg.expert_fraction)
+        chosen = env_ids[pick]
+        if chosen.numel() == 0:
+            return
+        index = torch.randint(0, self.num_paths, (chosen.numel(),), device=self.device)
+        self.path_id[chosen] = index
+        self.pose_command_b[chosen] = self._goal_pose[index]
+        self._write_arm(chosen, self._q0[index], self._qd0[index], store_spawn=True)
+
+    def _restore_kept(self, env_ids: torch.Tensor) -> None:
+        if env_ids.numel() == 0:
+            return
+        index = self.path_id[env_ids]
+        active = index >= 0
+        chosen = env_ids[active]
+        if chosen.numel() == 0:
+            return
+        kept = index[active]
+        self._write_arm(chosen, self._q0[kept], self._qd0[kept], store_spawn=True)
+
+    def _write_arm(self, env_ids: torch.Tensor, position: torch.Tensor, velocity: torch.Tensor, store_spawn: bool) -> None:
+        asset = self.robot
+        joint_pos = asset.data.joint_pos[env_ids].clone()
+        joint_vel = asset.data.joint_vel[env_ids].clone()
+        limits = asset.data.soft_joint_pos_limits[env_ids][:, self._arm_ids]
+        joint_pos[:, self._arm_ids] = position.clamp(limits[..., 0], limits[..., 1])
+        joint_vel[:, self._arm_ids] = velocity
+        vel_limits = asset.data.soft_joint_vel_limits[env_ids]
+        joint_vel = joint_vel.clamp(-vel_limits, vel_limits)
+        asset.write_joint_state_to_sim(joint_pos, joint_vel, env_ids=env_ids)
+        asset.set_joint_position_target(joint_pos, env_ids=env_ids)
+        asset.set_joint_velocity_target(joint_vel, env_ids=env_ids)
+        if not store_spawn:
+            return
+        if not hasattr(self._env, "_reach_spawn_joint_pos"):
+            self._env._reach_spawn_joint_pos = asset.data.default_joint_pos.clone()
+            self._env._reach_spawn_joint_vel = asset.data.default_joint_vel.clone()
+        self._env._reach_spawn_joint_pos[env_ids] = joint_pos
+        self._env._reach_spawn_joint_vel[env_ids] = joint_vel
+
+    def _ensure_goals(self) -> None:
+        if self._goals_ready:
+            return
+        asset = self.robot
+        saved_pos = asset.data.joint_pos.clone()
+        saved_vel = asset.data.joint_vel.clone()
+        goals = []
+        n = int(self._q_final.shape[0])
+        for start in range(0, n, self.num_envs):
+            count = min(self.num_envs, n - start)
+            env_ids = torch.arange(count, device=self.device)
+            zeros = torch.zeros(count, self._q_final.shape[-1], device=self.device)
+            self._write_arm(env_ids, self._q_final[start : start + count], zeros, store_spawn=False)
+            self._env.sim.forward()
+            asset.update(self._env.physics_dt)
+            ee = asset.data.body_pose_w[env_ids, self.body_idx]
+            pos_b, quat_b = subtract_frame_transforms(
+                self.origin_pos_w[env_ids],
+                self.origin_quat_w[env_ids],
+                ee[:, 0:3],
+                ee[:, 3:7],
+            )
+            goals.append(torch.cat((pos_b, quat_unique(quat_b)), dim=-1))
+        self._goal_pose = torch.cat(goals, dim=0)
+        asset.write_joint_state_to_sim(saved_pos, saved_vel)
+        asset.set_joint_position_target(saved_pos)
+        asset.set_joint_velocity_target(saved_vel)
+        self._goals_ready = True
+
+    def _check_scale(self) -> None:
+        if self._scale_checked:
+            return
+        scale = float(self._env.action_manager.get_term("arm_action").cfg.scale)
+        if abs(scale - self._action_scale) > 1.0e-5:
+            raise RuntimeError(f"Expert action scale is {self._action_scale}, the action uses {scale}.")
+        step_dt = float(self._env.step_dt)
+        if abs(step_dt - self._step_dt) > 1.0e-5:
+            raise RuntimeError(f"Expert step is {self._step_dt:.6f} s, the environment step is {step_dt:.6f} s.")
+        self._scale_checked = True
+
+
+def spline_expert_target(env: ManagerBasedEnv, command_name: str = "ee_pose") -> torch.Tensor:
+    """Expert acceleration and mask. Zeros when this command has no spline table."""
+    term = env.command_manager.get_term(command_name)
+    pack = getattr(term, "pack_expert_obs", None)
+    if pack is None:
+        return torch.zeros(env.num_envs, 7, device=env.device)
+    return pack()
+
+
+@configclass
+class SplineExpertPoseCommandCfg(UniformPoseTrigCommandCfg):
+    """Polar pose command that can replace some new targets with a short c-spline."""
+
+    class_type: type = SplineExpertPoseCommand
+    expert_fraction: float = 0.0
+    """Share of newly sampled commands that spawn a short c-spline. Defaults to 0."""
+
+    expert_lambda_max: float = 1.0
+    """Expert loss weight when the reach-time ratio is at or above ``expert_r_ref``."""
+
+    expert_r_ref: float = 3.616
+    """Policy-time / spline-time ratio that keeps the full expert weight."""
+
+    expert_window: int = 256
+    """Successful expert reaches kept for the median ratio."""
+
+    expert_joint_names: tuple[str, ...] = _ARM_JOINTS
+    """Arm joints, in the order of the expert table columns."""

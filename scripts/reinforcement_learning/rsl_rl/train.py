@@ -178,6 +178,30 @@ def _set_optimizer_lr(runner, learning_rate: float, schedule: str | None = None)
         group["lr"] = runner.alg.learning_rate
 
 
+def _apply_resume_checkpoint(agent_cfg, args_cli) -> None:
+    """Pin the CRI-F resume file when the command does not name one."""
+    if not getattr(agent_cfg, "resume", False):
+        return
+    run = getattr(agent_cfg, "resume_load_run", None)
+    checkpoint = getattr(agent_cfg, "resume_load_checkpoint", None)
+    if run and getattr(args_cli, "load_run", None) is None:
+        agent_cfg.load_run = run
+    if checkpoint and getattr(args_cli, "checkpoint", None) is None:
+        agent_cfg.load_checkpoint = checkpoint
+
+
+def _attach_spline_expert(runner, env) -> None:
+    """Give the expert PPO the pose command that owns the reach-time ratio."""
+    if not hasattr(runner.alg, "spline_command"):
+        return
+    term = env.unwrapped.command_manager.get_term("ee_pose")
+    if not hasattr(term, "refresh_lambda"):
+        return
+    runner.alg.spline_command = term
+    lam, ratio = term.refresh_lambda()
+    print(f"[INFO] Spline expert BC: lambda {lam:.3f}, ratio {ratio:.3f}, paths {term.num_paths}.")
+
+
 def _install_lr_switch(runner, agent_cfg) -> None:
     """Apply the runner learning rate, or switch it once at ``lr_switch_iter``.
 
@@ -393,6 +417,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         env = multi_agent_to_single_agent(env)
 
     # save resume path before creating a new log_dir
+    _apply_resume_checkpoint(agent_cfg, args_cli)
     if agent_cfg.resume or agent_cfg.algorithm.class_name == "Distillation":
         resume_path = get_checkpoint_path(log_root_path, agent_cfg.load_run, agent_cfg.load_checkpoint)
 
@@ -416,7 +441,13 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     # create runner from rsl-rl
     # The switch fields are read here. rsl_rl splats ``algorithm`` into PPO and rejects unknown keys.
     train_cfg = agent_cfg.to_dict()
-    for key in ("lr_switch_iter", "lr_switch_learning_rate", "lr_switch_schedule"):
+    for key in (
+        "lr_switch_iter",
+        "lr_switch_learning_rate",
+        "lr_switch_schedule",
+        "resume_load_run",
+        "resume_load_checkpoint",
+    ):
         train_cfg.pop(key, None)
     if agent_cfg.class_name == "OnPolicyRunner":
         runner = OnPolicyRunner(env, train_cfg, log_dir=log_dir, device=agent_cfg.device)
@@ -435,6 +466,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     # write git state to logs
     runner.add_git_repo_to_log(__file__)
     _wrap_runner_save_with_curriculum_state(runner, env)
+    _attach_spline_expert(runner, env)
     # load the checkpoint
     if agent_cfg.resume or agent_cfg.algorithm.class_name == "Distillation":
         print(f"[INFO]: Loading model checkpoint from: {resume_path}")

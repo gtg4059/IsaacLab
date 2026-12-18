@@ -116,7 +116,7 @@ class JointVelocityCriFilterAction(JointVelocityAction):
         self._speed_limit = self._named_limit_row(cfg.joint_speed_limit)
         self._effort_limit = self._named_limit_row(cfg.joint_effort_limit)
         self._q_at_command: torch.Tensor | None = None
-        if cfg.commit_pose or os.environ.get("SFD_CRI_STEP_COMPARE"):
+        if cfg.commit_pose or os.environ.get("SFD_CRI_STEP_COMPARE") or os.environ.get("SFD_CRI_ERROR_TINT"):
             self._install_pose_commit()
 
     def _named_limit_row(self, spec: dict[str, float] | None) -> torch.Tensor | None:
@@ -213,8 +213,37 @@ class JointVelocityCriFilterAction(JointVelocityAction):
             view.set_dof_velocities(vel, indices=asset._ALL_INDICES)
             self._env.sim.forward()
         self._append_step_compare(q_base, q_dll, q_phys, qd_phys, dt)
+        self._paint_prediction_error(q_dll, q_phys, self._qd_cmd, qd_phys)
         if cri_path and pos_phys is not None and vel_phys is not None:
             self._append_cri_compare(pos_phys, vel_phys, cri_path, dt)
+
+    def _paint_prediction_error(
+        self,
+        q_pred: torch.Tensor,
+        q_sim: torch.Tensor,
+        qd_pred: torch.Tensor,
+        qd_sim: torch.Tensor,
+    ) -> None:
+        """Flag a blue frame border while any |q| or |qd| error is at or above the threshold."""
+        raw = os.environ.get("SFD_CRI_ERROR_TINT", "")
+        if not raw:
+            return
+        try:
+            threshold = float(raw)
+        except ValueError:
+            return
+        q_over = float((q_pred[0] - q_sim[0]).abs().amax())
+        qd_over = float((qd_pred[0] - qd_sim[0]).abs().amax())
+        self._error_q_max = max(getattr(self, "_error_q_max", 0.0), q_over)
+        self._error_qd_max = max(getattr(self, "_error_qd_max", 0.0), qd_over)
+        hot = q_over >= threshold or qd_over >= threshold
+        if hot:
+            self._error_border_steps = getattr(self, "_error_border_steps", 0) + 1
+        if hot != getattr(self, "_error_border", False):
+            step = int(getattr(self, "_compare_step", 0))
+            state = "on" if hot else "off"
+            print(f"[INFO] prediction-error border {state} at step {step}", flush=True)
+        self._error_border = hot
 
     def _dll_pose(self, q0: torch.Tensor, dt: float) -> tuple[torch.Tensor, torch.Tensor]:
         """DLL next pose ``q + qd_cmd * dt`` from the position that entered the filter."""
@@ -443,7 +472,7 @@ class JointVelocityCriFilterAction(JointVelocityAction):
         if self._speed_limit is not None:
             qd_cmd = qd_cmd.clamp(-self._speed_limit, self._speed_limit)
             self._qd_cmd.copy_(qd_cmd)
-        if self.cfg.commit_pose or os.environ.get("SFD_CRI_STEP_COMPARE"):
+        if self.cfg.commit_pose or os.environ.get("SFD_CRI_STEP_COMPARE") or os.environ.get("SFD_CRI_ERROR_TINT"):
             self._q_at_command = self._asset.data.joint_pos[:, self._joint_ids].clone()
         self._asset.set_joint_velocity_target(qd_cmd, joint_ids=self._joint_ids)
         if not self.cfg.match_dll_velocity:
@@ -605,6 +634,15 @@ class JointAccelerationCriFilterAction(JointVelocityCriFilterAction):
         self._q_start: torch.Tensor | None = None
         self._qd_start: torch.Tensor | None = None
         self._tau_cmd: torch.Tensor | None = None
+
+    def process_actions(self, actions: torch.Tensor):
+        command_manager = getattr(self._env, "command_manager", None)
+        if command_manager is not None and "ee_pose" in command_manager.active_terms:
+            term = command_manager.get_term("ee_pose")
+            advance = getattr(term, "advance_spline_step", None)
+            if advance is not None:
+                advance()
+        super().process_actions(actions)
 
     def _integrate_acceleration(
         self, qdd: torch.Tensor
@@ -892,7 +930,7 @@ class JointAccelerationCriFilterAction(JointVelocityCriFilterAction):
         PhysX is not given that predicted pose. It integrates this torque.
         """
         effort = self._align_prediction_with_sent_torque()
-        if self.cfg.commit_pose or os.environ.get("SFD_CRI_STEP_COMPARE"):
+        if self.cfg.commit_pose or os.environ.get("SFD_CRI_STEP_COMPARE") or os.environ.get("SFD_CRI_ERROR_TINT"):
             self._q_at_command = self._asset.data.joint_pos[:, self._joint_ids].clone()
         self._asset.set_joint_effort_target(effort, joint_ids=self._joint_ids)
 

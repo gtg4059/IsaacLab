@@ -271,6 +271,9 @@ def _load_traces(path: str) -> tuple[list[int], dict[int, dict]]:
                 "steps": int(meta[0]),
                 "reached": bool(meta[1]),
             }
+            caught_key = f"caught_{path_id}"
+            if caught_key in data.files:
+                packed[path_id]["caught"] = np.asarray(data[caught_key], dtype=np.uint8)
     return path_ids, packed
 
 
@@ -285,7 +288,33 @@ def _grab(base, skip_black: bool) -> np.ndarray | None:
     return image.copy()
 
 
-def _save_clip(base, robot, arm_ids, term, joints: np.ndarray, goal: np.ndarray, path: str, dt: float) -> None:
+def _paint_filter_border(image: np.ndarray, caught: bool) -> np.ndarray:
+    """Blue border when the 0.96 certificate slowed the step, red when it did not."""
+    out = np.array(image, copy=True)
+    if out.dtype.kind == "f":
+        color = np.array([0.15, 0.39, 0.92] if caught else [0.86, 0.13, 0.13], dtype=out.dtype)
+    else:
+        color = np.array([37, 99, 235] if caught else [220, 32, 32], dtype=out.dtype)
+    thickness = max(12, min(out.shape[0], out.shape[1]) // 40)
+    channels = min(3, out.shape[-1])
+    out[:thickness, :, :channels] = color[:channels]
+    out[-thickness:, :, :channels] = color[:channels]
+    out[:, :thickness, :channels] = color[:channels]
+    out[:, -thickness:, :channels] = color[:channels]
+    return out
+
+
+def _save_clip(
+    base,
+    robot,
+    arm_ids,
+    term,
+    joints: np.ndarray,
+    goal: np.ndarray,
+    path: str,
+    dt: float,
+    caught: np.ndarray | None = None,
+) -> None:
     device = base.device
     dtype = robot.data.joint_pos.dtype
     env_ids = torch.zeros(1, device=device, dtype=torch.long)
@@ -302,7 +331,8 @@ def _save_clip(base, robot, arm_ids, term, joints: np.ndarray, goal: np.ndarray,
     term.time_left[:] = 1.0e6
     term._update_metrics()
     frames: list[np.ndarray] = []
-    for row in joints:
+    marked = 0
+    for index, row in enumerate(joints):
         arm = torch.tensor(row, device=device, dtype=dtype).unsqueeze(0)
         _write_arm(base, robot, arm_ids, arm, env_ids)
         term._debug_vis_callback(None)
@@ -313,12 +343,20 @@ def _save_clip(base, robot, arm_ids, term, joints: np.ndarray, goal: np.ndarray,
                 break
         if image is None:
             continue
+        if caught is not None and index < caught.shape[0]:
+            hot = bool(caught[index])
+            image = _paint_filter_border(image, hot)
+            marked += int(hot)
         frames.append(image)
     if not frames:
         raise RuntimeError(f"No frames for {path}")
     fps = max(1, int(round(1.0 / dt)))
     imageio.mimsave(path, frames, fps=fps, codec="libx264", quality=8)
-    print(f"[INFO] Video {path} frames={len(frames)} fps={fps} span={(len(frames) - 1) / fps:.3f}s", flush=True)
+    print(
+        f"[INFO] Video {path} frames={len(frames)} fps={fps} "
+        f"span={(len(frames) - 1) / fps:.3f}s blue={marked} red={len(frames) - marked}",
+        flush=True,
+    )
 
 
 def _render(env_cfg, path_ids: list[int], tags: list[str], packed: dict[int, dict]) -> None:
@@ -344,7 +382,19 @@ def _render(env_cfg, path_ids: list[int], tags: list[str], packed: dict[int, dic
         case = packed[path_id]
         policy_path = os.path.join(args_cli.out_dir, f"{tag}_env{path_id}.mp4")
         spline_path = os.path.join(args_cli.out_dir, f"{tag}_env{path_id}_cspline.mp4")
-        _save_clip(base, robot, arm_ids, term, case["q"], case["goal"], policy_path, dt)
+        _save_clip(
+            base,
+            robot,
+            arm_ids,
+            term,
+            case["q"],
+            case["goal"],
+            policy_path,
+            dt,
+            caught=case.get("caught"),
+        )
+        if case.get("caught") is not None:
+            continue
         times, joints = _spline(args_cli.khu_zip, path_id)
         grid, sampled = _resample(times, joints, dt)
         print(

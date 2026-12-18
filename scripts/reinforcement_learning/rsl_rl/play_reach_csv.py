@@ -308,6 +308,50 @@ def _configure_eval_rng(seed: int) -> None:
     """Re-pin RNGs for play eval (no torch.use_deterministic_algorithms — breaks CircularBuffer)."""
     configure_seed(seed, torch_deterministic=False)
 
+
+class PredictionErrorBorder(gym.Wrapper):
+    """Blue image border while the arm action flags a prediction error."""
+
+    def __init__(self, env, thickness: int = 18):
+        super().__init__(env)
+        self._thickness = int(thickness)
+        self._frames = 0
+        self._border_frames = 0
+
+    def _arm(self):
+        return self.unwrapped.action_manager.get_term("arm_action")
+
+    def render(self, *args, **kwargs):
+        frame = self.env.render(*args, **kwargs)
+        if frame is None:
+            return None
+        image = np.asarray(frame)
+        if image.ndim != 3 or image.shape[-1] < 3:
+            return frame
+        self._frames += 1
+        arm = self._arm()
+        if not getattr(arm, "_error_border", False):
+            return image
+        self._border_frames += 1
+        out = np.array(image, copy=True)
+        width = self._thickness
+        blue = np.array([37, 99, 235], dtype=out.dtype)
+        out[:width, :, :3] = blue
+        out[-width:, :, :3] = blue
+        out[:, :width, :3] = blue
+        out[:, -width:, :3] = blue
+        return out
+
+    def close(self):
+        arm = self._arm()
+        print(
+            f"[INFO] prediction-error border frames {self._border_frames}/{self._frames} "
+            f"max |q| {getattr(arm, '_error_q_max', 0.0):.6g} rad "
+            f"max |qd| {getattr(arm, '_error_qd_max', 0.0):.6g} rad/s",
+            flush=True,
+        )
+        return super().close()
+
 from isaaclab_rl.rsl_rl import (
     RslRlBaseRunnerCfg,
     RslRlVecEnvWrapper,
@@ -441,10 +485,17 @@ def _load_khu_endpoints(zip_path: str, n_env: int) -> tuple[np.ndarray, np.ndarr
     q0 = np.zeros((n_env, 6), dtype=np.float64)
     q1 = np.zeros((n_env, 6), dtype=np.float64)
     duration = np.zeros(n_env, dtype=np.float64)
+    path_ids = list(range(n_env))
+    one_path = os.environ.get("SFD_KHU_PATH", "")
+    if one_path:
+        ids = [int(part) for part in one_path.split(",") if part.strip()]
+        if len(ids) == n_env:
+            path_ids = ids
+            print(f"[INFO] KHU paths: {path_ids}", flush=True)
     with zipfile.ZipFile(zip_path) as archive:
-        for env_idx in range(n_env):
+        for env_idx, path_id in enumerate(path_ids):
             name = (
-                f"KHU_Example_Output/Path_{env_idx}/KHU_Recommend/"
+                f"KHU_Example_Output/Path_{path_id}/KHU_Recommend/"
                 "KHU_Collision_Risk_Analyze_Result.csv"
             )
             with archive.open(name) as raw:
@@ -914,6 +965,8 @@ def _run_one_shot_eval(
     episode_reach_writer: csv.DictWriter | None = None
     cri_trace_file: IO[str] | None = None
     cri_trace_writer: csv.DictWriter | None = None
+    catch_file: IO[str] | None = None
+    catch_writer: csv.DictWriter | None = None
     log_active: torch.Tensor | None = None
     attempt_active: torch.Tensor | None = None
     episode_ids: torch.Tensor | None = None
@@ -994,6 +1047,12 @@ def _run_one_shot_eval(
                             cri_trace_file, fieldnames=["env_idx", "sim_time_s", "max_cri"]
                         )
                         cri_trace_writer.writeheader()
+                    if os.environ.get("SFD_FILTER_CATCH_LOG") == "1" and write_traj:
+                        catch_file = open(os.path.join(export_csv_dir, "filter_catch.csv"), "w", newline="")
+                        catch_writer = csv.DictWriter(
+                            catch_file, fieldnames=["env_idx", "sim_time_s", "caught"]
+                        )
+                        catch_writer.writeheader()
                     log_active = torch.ones(base_env.num_envs, device=base_env.device, dtype=torch.bool)
                     attempt_active = torch.ones(base_env.num_envs, device=base_env.device, dtype=torch.bool)
                     episode_ids = torch.zeros(base_env.num_envs, device=base_env.device, dtype=torch.long)
@@ -1167,6 +1226,26 @@ def _run_one_shot_eval(
                     if csv_files is not None:
                         for handle in csv_files.values():
                             handle.flush()
+                    if catch_writer is not None and catch_file is not None:
+                        logged = (log_active & attempt_active).nonzero(as_tuple=False).view(-1)
+                        flag = getattr(base_env.scene["robot"].data, "_filter_still_over_rows", None)
+                        caught_row = None
+                        if isinstance(flag, torch.Tensor):
+                            caught_row = flag.detach().reshape(-1).to(dtype=torch.bool).cpu()
+                        t_catch = float(play_step) * dt
+                        catch_rows = []
+                        for env_idx in logged.tolist():
+                            caught = (
+                                caught_row is not None
+                                and env_idx < int(caught_row.shape[0])
+                                and bool(caught_row[env_idx].item())
+                            )
+                            catch_rows.append(
+                                {"env_idx": int(env_idx), "sim_time_s": t_catch, "caught": int(caught)}
+                            )
+                        if catch_rows:
+                            catch_writer.writerows(catch_rows)
+                            catch_file.flush()
 
                 sim_time_s = float(play_step) * dt
                 newly_success = attempt_active & reach_ev
@@ -1490,6 +1569,9 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         }
         print("[INFO] Recording videos during play.")
         print_dict(video_kwargs, nesting=4)
+        if os.environ.get("SFD_CRI_ERROR_TINT"):
+            env = PredictionErrorBorder(env)
+            print("[INFO] Blue frame border while |q| or |qd| error is at or above the tint threshold.")
         env = gym.wrappers.RecordVideo(env, **video_kwargs)
 
     env = RslRlVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)

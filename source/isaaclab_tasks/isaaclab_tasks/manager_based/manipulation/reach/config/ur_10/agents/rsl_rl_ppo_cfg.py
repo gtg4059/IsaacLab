@@ -60,6 +60,16 @@ class UR10ReachP2PPPORunnerCfg(UR10ReachPPORunnerCfg):
 @configclass
 class UR10ReachCRIFPPORunnerCfg(UR10ReachPPORunnerCfg):
     experiment_name = "reach_ur10_cri_f"
+    # train.py applies these when ``--resume`` is set and the CLI does not name a run or file.
+    resume_load_run = "2026-12-17_17-03-34$"
+    resume_load_checkpoint = r"model_8000\.pt$"
+
+    def __post_init__(self):
+        self.algorithm = self.algorithm.replace(
+            class_name="isaaclab_tasks.manager_based.manipulation.reach.mdp.expert_ppo:ExpertPPO"
+        )
+        # The expert group stays out of the network so a CRI-F checkpoint still loads.
+        self.obs_groups = {"actor": ["policy"], "critic": ["policy"]}
 
 
 @configclass
@@ -67,6 +77,15 @@ class UR10ReachCRIFAccPPORunnerCfg(UR10ReachCRIFPPORunnerCfg):
     """Same PPO setup as CRI-F. Logs stay in a separate run directory."""
 
     experiment_name = "reach_ur10_cri_f_acc"
+    resume_load_run = None
+    resume_load_checkpoint = None
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.experiment_name = "reach_ur10_cri_f_acc"
+        self.algorithm = self.algorithm.replace(class_name="PPO")
+        self.resume_load_run = None
+        self.resume_load_checkpoint = None
 
 
 @configclass
