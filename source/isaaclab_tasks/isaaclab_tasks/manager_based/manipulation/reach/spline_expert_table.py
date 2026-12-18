@@ -10,13 +10,12 @@ That file is part of the repository, so another machine does not need the
 CSV tree. Rebuild it only when the CSVs are available, by passing their root
 to :func:`build_table` or ``--root``.
 
-Each path whose last ``Time`` is under 6 s contributes the arm start state,
-the final arm joints, and one clipped acceleration command per environment step.
-Paths under 4 s are kept whole. A path from 4 s up to 6 s is left out when the
-end effector binds the speed scale for 40% or more of that duration.
-``Scale_9`` is the 2FG7 point. A sample counts when ``Scale_9`` equals
-``MinScale`` and ``MinScale`` is below the analysis cap 2. The interval after
-a sample belongs to that sample.
+The slowest 20% by the last ``Time`` are left out. A path at or above 6 s is
+also left out when the CRI duration is at least 1.5 times the original motion.
+The CRI duration is the last ``Time`` minus the first. The original duration is
+``Orig_MotionTime_s`` in the Case_7 summary. Each kept path contributes the arm
+start state, the final arm joints, and one clipped acceleration command per
+environment step.
 The CSV samples are not on the 1/15 s step, so joint velocity is interpolated
 onto that grid from the first sample. The command is
 ``clip((qd(t+dt) - qd(t)) / (dt * 7.5), -1, 1)``.
@@ -35,22 +34,20 @@ from pathlib import Path
 import numpy as np
 
 ARM_COLUMNS = 6
-TIME_LIMIT_S = 6.0
-# Paths at or above this duration are dropped when the end effector binds the scale.
-_EE_FILTER_FROM_S = 4.0
+# Longest fraction of the spline times, dropped before the 6 s rule.
+_SLOWEST_FRACTION = 0.20
+# Paths at or above this spline time are dropped when the CRI motion is 1.5 times the original.
+_LONG_S = 6.0
+# CRI duration / original duration. At this multiple the long motion is left out.
+_SLOWDOWN = 1.5
 STEP_DT_S = 1.0 / 15.0
 ACTION_SCALE = 7.5
-# VelocityMaximumMultiple in the Case_7 analysis file. A sample at this cap was not slowed.
-_SCALE_CAP = 2.0
-# From ``_EE_FILTER_FROM_S`` on, drop a path at or above this duration share.
-_EE_SCALE_FRACTION = 0.40
 _NPZ = Path(__file__).resolve().parent / "data" / "ur10_short_spline_expert.npz"
+_ORIG_SUMMARY = Path("/home/robotics/Case_7/KHU_Example_Output/KHU_Example_Summary.csv")
 _TIME_COL = 4
 _POS_COLS = list(range(6, 12))
 _VEL_COLS = list(range(14, 20))
-_MIN_SCALE_COL = 131
-_EE_SCALE_COL = 140
-_USECOLS = [_TIME_COL, *_POS_COLS, *_VEL_COLS, _MIN_SCALE_COL, _EE_SCALE_COL]
+_USECOLS = [_TIME_COL, *_POS_COLS, *_VEL_COLS]
 
 
 def expert_lambda(
@@ -82,28 +79,71 @@ def table_path() -> Path:
     return _NPZ
 
 
-def _end_effector_scale_fraction(time: np.ndarray, min_scale: np.ndarray, ee_scale: np.ndarray) -> float:
-    """Duration share whose binding speed scale is the end-effector point."""
-    duration = float(time[-1] - time[0])
-    if duration <= 0.0:
-        return 0.0
-    binding = (np.abs(ee_scale - min_scale) <= 1.0e-3) & (ee_scale > 1.0e-6) & (min_scale < _SCALE_CAP - 1.0e-3)
-    return float(np.diff(time)[binding[:-1]].sum() / duration)
+def _load_orig_times(summary: Path) -> dict[int, float]:
+    """Original motion duration by path, from the Case_7 summary."""
+    if not summary.is_file():
+        raise FileNotFoundError(f"Original motion times are missing: {summary}")
+    with summary.open(newline="") as handle:
+        rows = csv.DictReader(handle)
+        if rows.fieldnames is None or "Orig_MotionTime_s" not in rows.fieldnames:
+            raise RuntimeError(f"{summary} has no Orig_MotionTime_s column.")
+        return {int(row["PathIndex"]): float(row["Orig_MotionTime_s"]) for row in rows}
 
 
-def _check_scale_columns(csv_path: Path) -> None:
-    with csv_path.open(newline="") as handle:
-        header = next(csv.reader(handle))
-    if header[_MIN_SCALE_COL] != "MinScale" or header[_EE_SCALE_COL] != "Scale_9":
-        raise RuntimeError(
-            f"{csv_path} scale columns are {header[_MIN_SCALE_COL]!r} and {header[_EE_SCALE_COL]!r}."
-        )
+def _spline_clock(csv_path: Path) -> tuple[float, float] | None:
+    """Last ``Time`` and CRI duration. ``None`` when the file has fewer than two samples."""
+    time = np.loadtxt(csv_path, delimiter=",", skiprows=1, usecols=_TIME_COL)
+    time = np.atleast_1d(time)
+    if time.shape[0] < 2 or float(time[-1]) <= float(time[0]):
+        return None
+    return float(time[-1]), float(time[-1] - time[0])
 
 
-def build_table(root: Path | str, dest: Path | None = None) -> Path:
-    """Write the short-spline table from ``Path_*/KHU_Recommend`` CSV files."""
+def _kept_ids(root: Path, orig_times: dict[int, float]) -> tuple[set[int], dict[str, float]]:
+    """Paths left after the slowest 20% and the long 1.5x rule."""
+    clock: list[tuple[int, float, float]] = []
+    for path_id in range(8192):
+        csv_path = root / f"Path_{path_id}" / "KHU_Recommend" / "KHU_Collision_Risk_Analyze_Result.csv"
+        if not csv_path.is_file():
+            continue
+        measured = _spline_clock(csv_path)
+        if measured is None:
+            continue
+        last, duration = measured
+        orig = orig_times.get(path_id)
+        if orig is None or orig <= 0.0:
+            raise RuntimeError(f"Path_{path_id} has no original motion time.")
+        clock.append((path_id, last, duration / orig))
+    if not clock:
+        raise RuntimeError(f"No c-spline CSV under {root}.")
+    order = sorted(clock, key=lambda row: (row[1], row[0]))
+    n_slow = int(round(len(order) * _SLOWEST_FRACTION))
+    slow_ids = {row[0] for row in order[-n_slow:]} if n_slow else set()
+    kept: set[int] = set()
+    long_scaled = 0
+    for path_id, last, ratio in clock:
+        if path_id in slow_ids:
+            continue
+        if last >= _LONG_S and ratio >= _SLOWDOWN:
+            long_scaled += 1
+            continue
+        kept.add(path_id)
+    stats = {
+        "paths": float(len(clock)),
+        "dropped_slowest": float(n_slow),
+        "slowest_time_s": float(order[-n_slow][1]) if n_slow else float("nan"),
+        "dropped_long_scaled": float(long_scaled),
+        "kept_ge_6s": float(sum(1 for path_id, last, _ratio in clock if path_id in kept and last >= _LONG_S)),
+    }
+    return kept, stats
+
+
+def build_table(root: Path | str, dest: Path | None = None, orig_summary: Path | str | None = None) -> Path:
+    """Write the spline table from ``Path_*/KHU_Recommend`` CSV files."""
     root = Path(root)
     dest = Path(dest) if dest is not None else _NPZ
+    orig_times = _load_orig_times(Path(orig_summary) if orig_summary is not None else _ORIG_SUMMARY)
+    kept_ids, stats = _kept_ids(root, orig_times)
     q0_list: list[np.ndarray] = []
     qd0_list: list[np.ndarray] = []
     q_final_list: list[np.ndarray] = []
@@ -111,29 +151,16 @@ def build_table(root: Path | str, dest: Path | None = None) -> Path:
     length_list: list[int] = []
     time_list: list[float] = []
     path_list: list[int] = []
-    dropped_time: list[float] = []
     clipped = 0
     commands = 0
-    columns_checked = False
     for path_id in range(8192):
-        csv_path = root / f"Path_{path_id}" / "KHU_Recommend" / "KHU_Collision_Risk_Analyze_Result.csv"
-        if not csv_path.is_file():
+        if path_id not in kept_ids:
             continue
-        if not columns_checked:
-            _check_scale_columns(csv_path)
-            columns_checked = True
+        csv_path = root / f"Path_{path_id}" / "KHU_Recommend" / "KHU_Collision_Risk_Analyze_Result.csv"
         data = np.loadtxt(csv_path, delimiter=",", skiprows=1, usecols=_USECOLS)
         if data.ndim == 1:
             data = data.reshape(1, -1)
-        if data.shape[0] < 2:
-            continue
         time = data[:, 0]
-        last = float(time[-1])
-        if last >= TIME_LIMIT_S or last <= float(time[0]):
-            continue
-        if last >= _EE_FILTER_FROM_S and _end_effector_scale_fraction(time, data[:, -2], data[:, -1]) >= _EE_SCALE_FRACTION:
-            dropped_time.append(last)
-            continue
         qd = data[:, 1 + ARM_COLUMNS : 1 + 2 * ARM_COLUMNS]
         raw = _resample_command(time, qd)
         action = np.clip(raw, -1.0, 1.0).astype(np.float32)
@@ -149,7 +176,7 @@ def build_table(root: Path | str, dest: Path | None = None) -> Path:
         time_list.append(float(time[-1]))
         path_list.append(path_id)
     if not path_list:
-        raise RuntimeError(f"No c-spline under {TIME_LIMIT_S:.1f} s in {root}.")
+        raise RuntimeError(f"No c-spline left after the slowest-20% and 6 s rules in {root}.")
     max_len = max(length_list)
     actions = np.zeros((len(path_list), max_len, ARM_COLUMNS), dtype=np.float32)
     for row, action in enumerate(action_list):
@@ -168,18 +195,18 @@ def build_table(root: Path | str, dest: Path | None = None) -> Path:
         step_dt=np.float32(STEP_DT_S),
         clipped=np.int64(clipped),
         commands=np.int64(commands),
-        dropped_ee=np.int64(len(dropped_time)),
+        dropped_slowest=np.int64(stats["dropped_slowest"]),
+        dropped_long_scaled=np.int64(stats["dropped_long_scaled"]),
     )
     kept = np.asarray(time_list, dtype=np.float64)
-    dropped = np.asarray(dropped_time, dtype=np.float64)
-    within = kept < _EE_FILTER_FROM_S
     print(
-        f"kept {kept.size} within_4s {int(within.sum())} from_4s_to_6s {int((~within).sum())} "
-        f"dropped_ee {dropped.size} "
+        f"kept {kept.size} of {int(stats['paths'])} "
+        f"dropped_slowest {int(stats['dropped_slowest'])} cutoff {stats['slowest_time_s']:.3f} "
+        f"dropped_long_scaled {int(stats['dropped_long_scaled'])} "
+        f"kept_ge_6s {int(stats['kept_ge_6s'])} "
         f"kept_time_median {float(np.median(kept)):.3f} "
-        f"within_4s_median {float(np.median(kept[within])):.3f} "
-        f"from_4s_to_6s_median {float(np.median(kept[~within])):.3f} "
-        f"dropped_time_median {float(np.median(dropped)) if dropped.size else float('nan'):.3f}"
+        f"kept_time_mean {float(kept.mean()):.3f} "
+        f"kept_time_min {float(kept.min()):.3f} kept_time_max {float(kept.max()):.3f}"
     )
     return dest
 
@@ -225,10 +252,16 @@ if __name__ == "__main__":
         help="Directory that contains Path_*/KHU_Recommend. Defaults to CRI_SPLINE_CSV_ROOT.",
     )
     parser.add_argument("--dest", type=Path, default=_NPZ, help="Output npz path.")
+    parser.add_argument(
+        "--orig-summary",
+        type=Path,
+        default=_ORIG_SUMMARY,
+        help="Case_7 KHU_Example_Summary.csv. Orig_MotionTime_s is the original duration.",
+    )
     args = parser.parse_args()
     if not args.root:
         raise SystemExit("Pass --root or set CRI_SPLINE_CSV_ROOT. Training does not need the CSV tree.")
-    out = build_table(args.root, args.dest)
+    out = build_table(args.root, args.dest, args.orig_summary)
     table = np.load(out)
     _check_one(table, Path(args.root))
     times = table["times"]
