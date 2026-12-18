@@ -451,7 +451,7 @@ class CRIFCurriculumCfg:
             "modify_params": {
                 "switch_step": _FILTER_ON_STEP,
                 "initial_weight": 0.0,
-                "final_weight": -100.0,
+                "final_weight": -2.0,
             },
         },
     )
