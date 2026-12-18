@@ -219,7 +219,7 @@ class UR10CRIFReachEnvCfg(CRIFReachEnvCfg):
             mode="startup",
             params={"asset_cfg": SceneEntityCfg("robot"), "limit_rad": position_stop},
         )
-        self.commands.ee_pose = _with_spline_expert(self.commands.ee_pose, 0.25)
+        self.commands.ee_pose = _with_spline_expert(self.commands.ee_pose, 0.50)
 
 
 @configclass
