@@ -46,6 +46,12 @@ parser.add_argument(
     default=False,
     help="Write only the policy clips. The c-spline clips stay as they are.",
 )
+parser.add_argument(
+    "--goal_from_final",
+    action="store_true",
+    default=False,
+    help="Place the hand target on the last c-spline joint sample.",
+)
 AppLauncher.add_app_launcher_args(parser)
 args_cli, hydra_args = parser.parse_known_args()
 args_cli.enable_cameras = True
@@ -305,6 +311,18 @@ def main(env_cfg, agent_cfg):
                 sample_hand.append(_hand(robot, base_body, ee))
             spline_q = _resample(sample_t, sample_q, dt)
             duration = float(sample_t[-1])
+            if args_cli.goal_from_final:
+                _write_arm(robot, base, names, sample_q[-1])
+                goal_pos, goal_quat = subtract_frame_transforms(
+                    term.origin_pos_w,
+                    term.origin_quat_w,
+                    robot.data.body_pos_w[:, ee],
+                    robot.data.body_quat_w[:, ee],
+                )
+                term.pose_command_b[:, :3] = goal_pos
+                term.pose_command_b[:, 3:] = goal_quat
+                term.time_left[:] = 1.0e6
+                term._update_metrics()
             hand_rows.append(
                 {
                     "tag": tag,

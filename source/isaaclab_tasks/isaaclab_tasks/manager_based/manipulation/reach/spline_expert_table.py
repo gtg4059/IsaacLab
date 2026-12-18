@@ -10,8 +10,13 @@ That file is part of the repository, so another machine does not need the
 CSV tree. Rebuild it only when the CSVs are available, by passing their root
 to :func:`build_table` or ``--root``.
 
-Each path whose last ``Time`` is under 4 s contributes the arm start state,
+Each path whose last ``Time`` is under 6 s contributes the arm start state,
 the final arm joints, and one clipped acceleration command per environment step.
+Paths under 4 s are kept whole. A path from 4 s up to 6 s is left out when the
+end effector binds the speed scale for 40% or more of that duration.
+``Scale_9`` is the 2FG7 point. A sample counts when ``Scale_9`` equals
+``MinScale`` and ``MinScale`` is below the analysis cap 2. The interval after
+a sample belongs to that sample.
 The CSV samples are not on the 1/15 s step, so joint velocity is interpolated
 onto that grid from the first sample. The command is
 ``clip((qd(t+dt) - qd(t)) / (dt * 7.5), -1, 1)``.
@@ -23,19 +28,29 @@ in the order shoulder pan, shoulder lift, elbow, wrist 1, wrist 2, wrist 3.
 from __future__ import annotations
 
 import argparse
+import csv
 import os
 from pathlib import Path
 
 import numpy as np
 
 ARM_COLUMNS = 6
-TIME_LIMIT_S = 4.0
+TIME_LIMIT_S = 6.0
+# Paths at or above this duration are dropped when the end effector binds the scale.
+_EE_FILTER_FROM_S = 4.0
 STEP_DT_S = 1.0 / 15.0
 ACTION_SCALE = 7.5
+# VelocityMaximumMultiple in the Case_7 analysis file. A sample at this cap was not slowed.
+_SCALE_CAP = 2.0
+# From ``_EE_FILTER_FROM_S`` on, drop a path at or above this duration share.
+_EE_SCALE_FRACTION = 0.40
 _NPZ = Path(__file__).resolve().parent / "data" / "ur10_short_spline_expert.npz"
 _TIME_COL = 4
 _POS_COLS = list(range(6, 12))
 _VEL_COLS = list(range(14, 20))
+_MIN_SCALE_COL = 131
+_EE_SCALE_COL = 140
+_USECOLS = [_TIME_COL, *_POS_COLS, *_VEL_COLS, _MIN_SCALE_COL, _EE_SCALE_COL]
 
 
 def expert_lambda(
@@ -67,6 +82,24 @@ def table_path() -> Path:
     return _NPZ
 
 
+def _end_effector_scale_fraction(time: np.ndarray, min_scale: np.ndarray, ee_scale: np.ndarray) -> float:
+    """Duration share whose binding speed scale is the end-effector point."""
+    duration = float(time[-1] - time[0])
+    if duration <= 0.0:
+        return 0.0
+    binding = (np.abs(ee_scale - min_scale) <= 1.0e-3) & (ee_scale > 1.0e-6) & (min_scale < _SCALE_CAP - 1.0e-3)
+    return float(np.diff(time)[binding[:-1]].sum() / duration)
+
+
+def _check_scale_columns(csv_path: Path) -> None:
+    with csv_path.open(newline="") as handle:
+        header = next(csv.reader(handle))
+    if header[_MIN_SCALE_COL] != "MinScale" or header[_EE_SCALE_COL] != "Scale_9":
+        raise RuntimeError(
+            f"{csv_path} scale columns are {header[_MIN_SCALE_COL]!r} and {header[_EE_SCALE_COL]!r}."
+        )
+
+
 def build_table(root: Path | str, dest: Path | None = None) -> Path:
     """Write the short-spline table from ``Path_*/KHU_Recommend`` CSV files."""
     root = Path(root)
@@ -78,21 +111,30 @@ def build_table(root: Path | str, dest: Path | None = None) -> Path:
     length_list: list[int] = []
     time_list: list[float] = []
     path_list: list[int] = []
+    dropped_time: list[float] = []
     clipped = 0
     commands = 0
+    columns_checked = False
     for path_id in range(8192):
         csv_path = root / f"Path_{path_id}" / "KHU_Recommend" / "KHU_Collision_Risk_Analyze_Result.csv"
         if not csv_path.is_file():
             continue
-        data = np.loadtxt(csv_path, delimiter=",", skiprows=1, usecols=[_TIME_COL, *_POS_COLS, *_VEL_COLS])
+        if not columns_checked:
+            _check_scale_columns(csv_path)
+            columns_checked = True
+        data = np.loadtxt(csv_path, delimiter=",", skiprows=1, usecols=_USECOLS)
         if data.ndim == 1:
             data = data.reshape(1, -1)
         if data.shape[0] < 2:
             continue
         time = data[:, 0]
-        if float(time[-1]) >= TIME_LIMIT_S or float(time[-1]) <= float(time[0]):
+        last = float(time[-1])
+        if last >= TIME_LIMIT_S or last <= float(time[0]):
             continue
-        qd = data[:, 1 + ARM_COLUMNS :]
+        if last >= _EE_FILTER_FROM_S and _end_effector_scale_fraction(time, data[:, -2], data[:, -1]) >= _EE_SCALE_FRACTION:
+            dropped_time.append(last)
+            continue
+        qd = data[:, 1 + ARM_COLUMNS : 1 + 2 * ARM_COLUMNS]
         raw = _resample_command(time, qd)
         action = np.clip(raw, -1.0, 1.0).astype(np.float32)
         clipped += int(np.count_nonzero(np.abs(raw) > 1.0))
@@ -126,6 +168,18 @@ def build_table(root: Path | str, dest: Path | None = None) -> Path:
         step_dt=np.float32(STEP_DT_S),
         clipped=np.int64(clipped),
         commands=np.int64(commands),
+        dropped_ee=np.int64(len(dropped_time)),
+    )
+    kept = np.asarray(time_list, dtype=np.float64)
+    dropped = np.asarray(dropped_time, dtype=np.float64)
+    within = kept < _EE_FILTER_FROM_S
+    print(
+        f"kept {kept.size} within_4s {int(within.sum())} from_4s_to_6s {int((~within).sum())} "
+        f"dropped_ee {dropped.size} "
+        f"kept_time_median {float(np.median(kept)):.3f} "
+        f"within_4s_median {float(np.median(kept[within])):.3f} "
+        f"from_4s_to_6s_median {float(np.median(kept[~within])):.3f} "
+        f"dropped_time_median {float(np.median(dropped)) if dropped.size else float('nan'):.3f}"
     )
     return dest
 
