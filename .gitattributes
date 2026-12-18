@@ -10,5 +10,6 @@
 *.pt filter=lfs diff=lfs merge=lfs -text
 *.jit filter=lfs diff=lfs merge=lfs -text
 *.hdf5 filter=lfs diff=lfs merge=lfs -text
+source/isaaclab_tasks/isaaclab_tasks/manager_based/manipulation/reach/data/ur10_short_spline_expert.npz binary
 
 *.bat text eol=crlf

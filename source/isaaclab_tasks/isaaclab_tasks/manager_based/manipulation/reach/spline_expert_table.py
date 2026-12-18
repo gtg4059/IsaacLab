@@ -5,6 +5,11 @@
 
 """Short c-spline expert table for the UR10 CRI-F reach task.
 
+Training reads ``data/ur10_short_spline_expert.npz`` next to this module.
+That file is part of the repository, so another machine does not need the
+CSV tree. Rebuild it only when the CSVs are available, by passing their root
+to :func:`build_table` or ``--root``.
+
 Each path whose last ``Time`` is under 4 s contributes the arm start state,
 the final arm joints, and one clipped acceleration command per environment step.
 The CSV samples are not on the 1/15 s step, so joint velocity is interpolated
@@ -17,6 +22,8 @@ in the order shoulder pan, shoulder lift, elbow, wrist 1, wrist 2, wrist 3.
 
 from __future__ import annotations
 
+import argparse
+import os
 from pathlib import Path
 
 import numpy as np
@@ -25,7 +32,6 @@ ARM_COLUMNS = 6
 TIME_LIMIT_S = 4.0
 STEP_DT_S = 1.0 / 15.0
 ACTION_SCALE = 7.5
-_ROOT = Path("/home/robotics/Case_7_KHU_Recommend/KHU_Example_Output")
 _NPZ = Path(__file__).resolve().parent / "data" / "ur10_short_spline_expert.npz"
 _TIME_COL = 4
 _POS_COLS = list(range(6, 12))
@@ -49,9 +55,9 @@ def table_path() -> Path:
     return _NPZ
 
 
-def build_table(root: Path | None = None, dest: Path | None = None) -> Path:
-    """Write the short-spline table. Existing files are replaced."""
-    root = Path(root) if root is not None else _ROOT
+def build_table(root: Path | str, dest: Path | None = None) -> Path:
+    """Write the short-spline table from ``Path_*/KHU_Recommend`` CSV files."""
+    root = Path(root)
     dest = Path(dest) if dest is not None else _NPZ
     q0_list: list[np.ndarray] = []
     qd0_list: list[np.ndarray] = []
@@ -123,9 +129,14 @@ def _resample_command(time: np.ndarray, qd: np.ndarray) -> np.ndarray:
 
 
 def load_table(path: Path | None = None) -> np.lib.npyio.NpzFile:
+    """Load the expert table shipped with the repository."""
     path = Path(path) if path is not None else _NPZ
     if not path.is_file():
-        build_table(dest=path)
+        raise FileNotFoundError(
+            f"Short-spline expert table is missing: {path}. "
+            "Clone the repository that contains this file, or rebuild it with "
+            "`python spline_expert_table.py --root <KHU_Example_Output>`."
+        )
     return np.load(path)
 
 
@@ -141,9 +152,19 @@ def _check_one(table: np.lib.npyio.NpzFile, root: Path) -> None:
 
 
 if __name__ == "__main__":
-    out = build_table()
+    parser = argparse.ArgumentParser(description="Rebuild the short-spline expert table from KHU CSV files.")
+    parser.add_argument(
+        "--root",
+        default=os.environ.get("CRI_SPLINE_CSV_ROOT"),
+        help="Directory that contains Path_*/KHU_Recommend. Defaults to CRI_SPLINE_CSV_ROOT.",
+    )
+    parser.add_argument("--dest", type=Path, default=_NPZ, help="Output npz path.")
+    args = parser.parse_args()
+    if not args.root:
+        raise SystemExit("Pass --root or set CRI_SPLINE_CSV_ROOT. Training does not need the CSV tree.")
+    out = build_table(args.root, args.dest)
     table = np.load(out)
-    _check_one(table, _ROOT)
+    _check_one(table, Path(args.root))
     times = table["times"]
     print(f"path {out}")
     print(f"paths {len(times)} time_min {float(times.min()):.3f} time_max {float(times.max()):.3f}")
