@@ -38,17 +38,29 @@ _POS_COLS = list(range(6, 12))
 _VEL_COLS = list(range(14, 20))
 
 
-def expert_lambda(ratio: float, r_ref: float = 3.616, lambda_max: float = 1.0) -> float:
-    """``lambda_max * clip((ratio - 1) / (r_ref - 1), 0, 1)``."""
+def expert_lambda(
+    ratio: float,
+    r_ref: float = 3.616,
+    lambda_max: float = 1.0,
+    lambda_min: float = 0.0,
+) -> float:
+    """``max(lambda_min, lambda_max * clip((ratio - 1) / (r_ref - 1), 0, 1))``."""
     span = float(r_ref) - 1.0
+    floor = float(lambda_min)
+    cap = float(lambda_max)
+    if floor > cap:
+        floor = cap
     if span <= 0.0:
-        return 0.0
+        return floor
     scale = (float(ratio) - 1.0) / span
     if scale < 0.0:
         scale = 0.0
     elif scale > 1.0:
         scale = 1.0
-    return float(lambda_max) * scale
+    weight = cap * scale
+    if weight < floor:
+        return floor
+    return weight
 
 
 def table_path() -> Path:

@@ -144,7 +144,12 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
             return self.lambda_value, self.ratio_value
         sample = self._ratios if self._ratio_n >= self._ratios.shape[0] else self._ratios[: self._ratio_n]
         ratio = float(sample.median())
-        lam = expert_lambda(ratio, float(self.cfg.expert_r_ref), float(self.cfg.expert_lambda_max))
+        lam = expert_lambda(
+            ratio,
+            float(self.cfg.expert_r_ref),
+            float(self.cfg.expert_lambda_max),
+            float(self.cfg.expert_lambda_min),
+        )
         self.lambda_value = lam
         self.ratio_value = ratio
         return lam, ratio
@@ -300,6 +305,9 @@ class SplineExpertPoseCommandCfg(UniformPoseTrigCommandCfg):
 
     expert_lambda_max: float = 1.0
     """Expert loss weight when the reach-time ratio is at or above ``expert_r_ref``."""
+
+    expert_lambda_min: float = 0.05
+    """Expert loss weight kept when the scheduled weight would fall below this."""
 
     expert_r_ref: float = 3.616
     """Policy-time / spline-time ratio that keeps the full expert weight."""
