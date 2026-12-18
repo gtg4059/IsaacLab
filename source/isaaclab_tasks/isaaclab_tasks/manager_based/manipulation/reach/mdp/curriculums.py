@@ -508,13 +508,60 @@ def hold_steps_by_step(
     return int(min(final, initial + stages * int(increment)))
 
 
+class expert_bc_enable_curriculum(ManagerTermBase):
+    """Hold the expert loss at 0 until ``switch_step``, then a flat weight.
+
+    Before the step, ``expert_lambda_min`` and ``expert_lambda_max`` are 0.
+    At the step and after, both are ``lambda_on``, so the reach-time schedule
+    cannot move the weight. ``expert_bc_release_curriculum`` is the later term
+    in the same pass: it may set the floor back to 0 after this write.
+    A resumed run applies the same step through ``common_step_counter``.
+    """
+
+    def __init__(self, cfg: CurriculumTermCfg, env: ManagerBasedRLEnv):
+        super().__init__(cfg, env)
+        self._switch_step = int(cfg.params["switch_step"])
+        self._command_name = str(cfg.params.get("command_name", "ee_pose"))
+        self._lambda_on = float(cfg.params.get("lambda_on", 0.5))
+        self._announced = False
+
+    def _spline_command(self):
+        command = self._env.command_manager.get_term(self._command_name)
+        if not hasattr(command, "refresh_lambda"):
+            return None
+        return command
+
+    def __call__(
+        self,
+        env: ManagerBasedRLEnv,
+        env_ids: Sequence[int],
+        switch_step: int,
+        command_name: str = "ee_pose",
+        lambda_on: float = 0.5,
+    ) -> float:
+        del switch_step, command_name, lambda_on
+        command = self._spline_command()
+        if command is None:
+            return 0.0
+        if int(env.common_step_counter) < self._switch_step:
+            command.cfg.expert_lambda_min = 0.0
+            command.cfg.expert_lambda_max = 0.0
+            return 0.0
+        command.cfg.expert_lambda_min = self._lambda_on
+        command.cfg.expert_lambda_max = self._lambda_on
+        if not self._announced:
+            print(f"[INFO] Expert BC on from step {self._switch_step} at weight {self._lambda_on}.")
+            self._announced = True
+        return self._lambda_on
+
+
 class expert_bc_release_curriculum(ManagerTermBase):
     """Drop the expert loss floor at ``switch_step``.
 
-    ``expert_lambda_max`` stays at the value set on the command, so a flat
-    0.5 weight is unchanged until this step. At the step and after,
-    ``expert_lambda_min`` is 0 and the reach-time schedule can fall below
-    that cap. A resumed run applies the same step through
+    ``expert_lambda_max`` stays at the value written earlier in this pass.
+    Before this step the enable term can hold a flat weight. At this step and
+    after, ``expert_lambda_min`` is 0 and the reach-time schedule can fall
+    below that cap. A resumed run applies the same step through
     ``common_step_counter``.
     """
 

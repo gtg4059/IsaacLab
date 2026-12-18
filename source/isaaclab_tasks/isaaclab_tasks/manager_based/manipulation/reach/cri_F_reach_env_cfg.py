@@ -78,6 +78,10 @@ import isaaclab_tasks.manager_based.manipulation.reach.mdp as mdp
 _ONE_SHOT_UNTIL = 48 * 4000
 # The filter and the tracking penalties switch together.
 _FILTER_ON_STEP = 48 * 8000
+# Expert BC weight is 0 until this step, then a flat 0.5.
+_EXPERT_BC_ON_STEP = 48 * 18000
+# After the flat 0.5, the floor becomes 0. The 0.5 cap stays.
+_EXPERT_BC_RELEASE_STEP = 48 * 24000
 
 
 def _deactivate_colliders(prim_path: str, keep_suffixes: tuple[str, ...] = ()) -> int:
@@ -375,8 +379,9 @@ class CRIFCurriculumCfg:
     redrawn inside the episode. The filter turns on at ``_FILTER_ON_STEP``, and
     the pose-tracking penalties go to 0. ``action_rate`` goes to 0, and a 10%
     step pays −1. ``ovf_rewind_bonus`` is −0.02, then −20, then 0.
-    ``is_alive`` is 0, then −2, then −4. The expert loss weight is a flat
-    0.5 until a curriculum sets ``expert_lambda_min`` to 0.
+    ``is_alive`` is 0, then −2, then −4. The expert loss weight is 0 until
+    iteration 12000, then a flat 0.5. At iteration 16000 the floor becomes 0
+    and the 0.5 cap stays.
     """
 
     # −0.02 until iteration 4000, −20 until the filter turns on, then 0.
@@ -471,14 +476,24 @@ class CRIFCurriculumCfg:
             },
         },
     )
+    # Weight 0 until iteration 12000, then a flat 0.5. Listed before the release
+    # so a later step can drop the floor after this term writes 0.5.
+    expert_bc_enable = CurrTerm(
+        func=mdp.expert_bc_enable_curriculum,
+        params={
+            "switch_step": _EXPERT_BC_ON_STEP,
+            "command_name": "ee_pose",
+            "lambda_on": 0.5,
+        },
+    )
     # At this step the expert floor becomes 0. The 0.5 cap stays.
-    # expert_bc_release = CurrTerm(
-    #     func=mdp.expert_bc_release_curriculum,
-    #     params={
-    #         "switch_step": 48 * 18000,
-    #         "command_name": "ee_pose",
-    #     },
-    # )
+    expert_bc_release = CurrTerm(
+        func=mdp.expert_bc_release_curriculum,
+        params={
+            "switch_step": _EXPERT_BC_RELEASE_STEP,
+            "command_name": "ee_pose",
+        },
+    )
 
 
 def apply_cri_f(cfg, *, joint_names: list[str], ee_body: str, arm_links: list[str] | tuple[str, ...]) -> None:
