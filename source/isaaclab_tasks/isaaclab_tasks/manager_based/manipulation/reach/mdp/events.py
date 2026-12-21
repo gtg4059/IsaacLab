@@ -223,6 +223,21 @@ def _rewind_reach_spawn(env: ManagerBasedEnv, env_ids: torch.Tensor) -> None:
     asset.set_joint_position_target(joint_pos, env_ids=env_ids)
     asset.set_joint_velocity_target(joint_vel, env_ids=env_ids)
     env.sim.forward()
+    _rewind_spline_sample(env, env_ids)
+
+
+def _rewind_spline_sample(env: ManagerBasedEnv, env_ids: torch.Tensor) -> None:
+    """After the arm returns to the spawn pose, the expert sample starts at 0."""
+    manager = getattr(env, "command_manager", None)
+    if manager is None or env_ids.numel() == 0:
+        return
+    try:
+        term = manager.get_term("ee_pose")
+    except (AttributeError, KeyError, ValueError):
+        return
+    rewind = getattr(term, "rewind_spline_step", None)
+    if rewind is not None:
+        rewind(env_ids)
 
 
 def rewind_arm_on_cri_limit(

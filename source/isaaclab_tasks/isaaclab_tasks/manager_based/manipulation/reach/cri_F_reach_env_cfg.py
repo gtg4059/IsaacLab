@@ -78,8 +78,8 @@ import isaaclab_tasks.manager_based.manipulation.reach.mdp as mdp
 _ONE_SHOT_UNTIL = 48 * 4000
 # The filter and the tracking penalties switch together.
 _FILTER_ON_STEP = 48 * 8000
-# Expert BC weight is 0 until this step, then a flat 0.5.
-# The same step turns on the closed-loop command, the on-path mask, and the path weight.
+# Expert BC weight is 0 until this step, then the configured flat weight.
+# The same step turns on the time-aligned expert command and the path weight.
 _EXPERT_BC_ON_STEP = _FILTER_ON_STEP
 # After the flat 0.5, the floor becomes 0. The 0.5 cap stays.
 _EXPERT_BC_RELEASE_STEP = 48 * 24000
@@ -479,9 +479,9 @@ class CRIFCurriculumCfg:
             },
         },
     )
-    # Weight 0 until the filter turns on, then a flat 0.5. The same step
-    # switches the expert command to the current arm state. Listed before the
-    # release so a later step can drop the floor after this term writes 0.5.
+    # Weight 0 until the filter step, then ``lambda_on``. The same step follows
+    # the next c-spline sample on every control step. Listed before the
+    # release so a later step can drop the floor after this term writes the weight.
     expert_bc_enable = CurrTerm(
         func=mdp.expert_bc_enable_curriculum,
         params={

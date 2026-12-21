@@ -11,11 +11,13 @@ the target and put the arm back at that start. The expert acceleration is
 exposed as an observation group the actor does not read.
 
 Until ``expert_closed_loop`` is set, the command is the sample at the
-wall-clock step. After that, the command is the sample nearest the current
-arm state, searched forward from the previous match. The mask stays on
-while that state is on the path, and at the path end until the episode
-resets. The mask value is ``1 / path length`` so each path has the same
-weight in the behavior-cloning average.
+wall-clock step. After that, each control step takes the next sample. A
+sample further ahead, at most ``expert_match_window`` later, replaces it
+when that pose is within ``expert_match_limit`` and closer. The mask stays
+on until the episode resets. Past the last command, the target remains
+that last acceleration. A rewind to the spawn pose selects sample 0 again.
+The mask value is ``1 / path length`` so each path has the same weight in
+the behavior-cloning average.
 """
 
 from __future__ import annotations
@@ -155,37 +157,39 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
         command = torch.where(valid.unsqueeze(-1), command, torch.zeros_like(command))
         return command, valid.to(dtype=command.dtype)
 
+    def rewind_spline_step(self, env_ids: torch.Tensor) -> None:
+        """The arm is back at the stored start. The next expert sample is 0."""
+        if self._actions is None or env_ids.numel() == 0:
+            return
+        self.spline_step[env_ids] = 0
+
     def _closed_loop_command(self, active: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Nearest forward sample, held at the path end until the episode resets."""
+        """Next c-spline sample. A closer in-limit pose may be used instead."""
         env_ids = active.nonzero(as_tuple=False).flatten()
         path = self.path_id[env_ids]
-        start = self.spline_step[env_ids]
+        issued = self.spline_step[env_ids]
         length = self._lengths[path]
         q_now = self.robot.data.joint_pos[env_ids][:, self._arm_ids]
         qd_now = self.robot.data.joint_vel[env_ids][:, self._arm_ids]
-        best_idx = start.clamp(min=0)
-        best_idx = torch.minimum(best_idx, length)
-        best_dist = torch.full((env_ids.shape[0],), float("inf"), device=self.device)
         window = int(self.cfg.expert_match_window)
         step_dt = float(self._step_dt)
-        for offset in range(window + 1):
-            idx = torch.minimum(start + offset, length)
+        floor = torch.minimum(issued.clamp(min=0), length)
+        window_distance = torch.empty((env_ids.shape[0], window), device=self.device)
+        for offset in range(window):
+            idx = torch.minimum(floor + offset, length)
             q_ref = self._q[path, idx]
             qd_ref = self._qd[path, idx]
             dist = torch.linalg.norm(q_now - q_ref, dim=-1)
             dist = dist + torch.linalg.norm((qd_now - qd_ref) * step_dt, dim=-1)
-            better = dist < best_dist
-            best_dist = torch.where(better, dist, best_dist)
-            best_idx = torch.where(better, idx, best_idx)
-        self.spline_step[env_ids] = best_idx
-        at_end = best_idx >= length
-        on_path = best_dist <= float(self.cfg.expert_match_limit)
-        use = on_path | at_end
-        step_c = best_idx.clamp(min=0, max=self._actions.shape[1] - 1)
+            window_distance[:, offset] = dist
+        chosen = select_time_aligned_sample(
+            floor, length, window_distance, float(self.cfg.expert_match_limit)
+        )
+        self.spline_step[env_ids] = chosen + 1
+        last_command = (length - 1).clamp(min=0)
+        step_c = torch.minimum(chosen, last_command).clamp(min=0, max=self._actions.shape[1] - 1)
         command = self._actions[path, step_c]
-        command = torch.where(at_end.unsqueeze(-1), torch.zeros_like(command), command)
-        command = torch.where(use.unsqueeze(-1), command, torch.zeros_like(command))
-        mask = use.to(dtype=command.dtype)
+        mask = torch.ones(env_ids.shape[0], device=self.device, dtype=command.dtype)
         if bool(self.cfg.expert_path_balance):
             mask = mask / length.to(dtype=command.dtype).clamp(min=1)
         return command, mask
@@ -340,6 +344,38 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
         self._scale_checked = True
 
 
+def select_time_aligned_sample(
+    issued: torch.Tensor,
+    length: torch.Tensor,
+    window_distance: torch.Tensor,
+    limit: float,
+) -> torch.Tensor:
+    """Pose-sample index whose acceleration is the expert target this step.
+
+    ``issued`` is the sample this step must reach. It is 0 when the episode
+    starts and after a rewind. Otherwise it is one past the sample used at
+    the previous step. ``length`` is the number of acceleration commands.
+    Pose samples are ``0`` through ``length``. Column ``k`` of
+    ``window_distance`` is the joint distance of pose ``min(issued + k, length)``.
+
+    The result is ``min(issued, length)`` when every candidate is beyond
+    ``limit``. A later column is used only when its distance is within
+    ``limit`` and smaller than the candidates before it.
+    """
+    floor = torch.minimum(issued.clamp(min=0), length)
+    chosen = floor.clone()
+    best = torch.full(issued.shape, float("inf"), device=issued.device, dtype=window_distance.dtype)
+    accepted = torch.zeros(issued.shape, dtype=torch.bool, device=issued.device)
+    for offset in range(window_distance.shape[1]):
+        idx = torch.minimum(floor + offset, length)
+        dist = window_distance[:, offset]
+        take = (dist <= limit) & (dist < best)
+        best = torch.where(take, dist, best)
+        chosen = torch.where(take, idx, chosen)
+        accepted = accepted | take
+    return torch.where(accepted, chosen, floor)
+
+
 def spline_expert_target(env: ManagerBasedEnv, command_name: str = "ee_pose") -> torch.Tensor:
     """Expert acceleration and mask. Zeros when this command has no spline table."""
     term = env.command_manager.get_term(command_name)
@@ -373,13 +409,13 @@ class SplineExpertPoseCommandCfg(UniformPoseTrigCommandCfg):
     """Arm joints, in the order of the expert table columns."""
 
     expert_closed_loop: bool = False
-    """Match the expert command to the current arm state. Defaults to the wall clock."""
+    """Follow the next c-spline sample each control step. Defaults to the wall clock."""
 
     expert_path_balance: bool = False
     """Weight each path equally in the behavior-cloning average."""
 
     expert_match_window: int = 16
-    """Forward samples searched from the previous match."""
+    """Later samples that can replace the scheduled sample when they are closer and within the limit."""
 
     expert_match_limit: float = 0.50
     """On-path limit of joint L2 plus velocity L2 times the step, in rad."""
