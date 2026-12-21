@@ -16,9 +16,11 @@ The CRI duration is the last ``Time`` minus the first. The original duration is
 ``Orig_MotionTime_s`` in the Case_7 summary. Each kept path contributes the arm
 start state, the final arm joints, and one clipped acceleration command per
 environment step.
-The CSV samples are not on the 1/15 s step, so joint velocity is interpolated
-onto that grid from the first sample. The command is
+The CSV samples are not on the 1/15 s step, so joint position and velocity
+are interpolated onto that grid from the first sample. The command is
 ``clip((qd(t+dt) - qd(t)) / (dt * 7.5), -1, 1)``.
+``q`` and ``qd`` keep one extra sample past the last command, the pose at
+the end of the path.
 Arm joints are ``Position_2``..``Position_7`` and ``Velocity_2``..``Velocity_7``,
 in the order shoulder pan, shoulder lift, elbow, wrist 1, wrist 2, wrist 3.
 ``times`` is the last ``Time`` value, the same duration the reach comparison uses.
@@ -148,6 +150,8 @@ def build_table(root: Path | str, dest: Path | None = None, orig_summary: Path |
     qd0_list: list[np.ndarray] = []
     q_final_list: list[np.ndarray] = []
     action_list: list[np.ndarray] = []
+    q_list: list[np.ndarray] = []
+    qd_list: list[np.ndarray] = []
     length_list: list[int] = []
     time_list: list[float] = []
     path_list: list[int] = []
@@ -168,10 +172,13 @@ def build_table(root: Path | str, dest: Path | None = None, orig_summary: Path |
         commands += int(action.size)
         q = data[:, 1 : 1 + ARM_COLUMNS].astype(np.float32)
         qd = qd.astype(np.float32)
+        q_grid, qd_grid = _resample_state(time, q, qd)
         q0_list.append(q[0])
         qd0_list.append(qd[0])
         q_final_list.append(q[-1])
         action_list.append(action)
+        q_list.append(q_grid)
+        qd_list.append(qd_grid)
         length_list.append(int(action.shape[0]))
         time_list.append(float(time[-1]))
         path_list.append(path_id)
@@ -179,14 +186,20 @@ def build_table(root: Path | str, dest: Path | None = None, orig_summary: Path |
         raise RuntimeError(f"No c-spline left after the slowest-20% and 6 s rules in {root}.")
     max_len = max(length_list)
     actions = np.zeros((len(path_list), max_len, ARM_COLUMNS), dtype=np.float32)
+    q_grid = np.zeros((len(path_list), max_len + 1, ARM_COLUMNS), dtype=np.float32)
+    qd_grid = np.zeros((len(path_list), max_len + 1, ARM_COLUMNS), dtype=np.float32)
     for row, action in enumerate(action_list):
         actions[row, : action.shape[0]] = action
+        q_grid[row, : q_list[row].shape[0]] = q_list[row]
+        qd_grid[row, : qd_list[row].shape[0]] = qd_list[row]
     dest.parent.mkdir(parents=True, exist_ok=True)
     np.savez(
         dest,
         q0=np.stack(q0_list),
         qd0=np.stack(qd0_list),
         q_final=np.stack(q_final_list),
+        q=q_grid,
+        qd=qd_grid,
         actions=actions,
         lengths=np.asarray(length_list, dtype=np.int64),
         times=np.asarray(time_list, dtype=np.float32),
@@ -209,6 +222,17 @@ def build_table(root: Path | str, dest: Path | None = None, orig_summary: Path |
         f"kept_time_min {float(kept.min()):.3f} kept_time_max {float(kept.max()):.3f}"
     )
     return dest
+
+
+def _resample_state(time: np.ndarray, q: np.ndarray, qd: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Joint position and velocity on the environment step, including the last sample."""
+    duration = float(time[-1] - time[0])
+    n_steps = int(np.ceil(duration / STEP_DT_S - 1.0e-8))
+    query = np.minimum(np.arange(n_steps + 1, dtype=np.float64) * STEP_DT_S, duration)
+    local_time = time - time[0]
+    q_query = np.stack([np.interp(query, local_time, q[:, joint]) for joint in range(ARM_COLUMNS)], axis=1)
+    qd_query = np.stack([np.interp(query, local_time, qd[:, joint]) for joint in range(ARM_COLUMNS)], axis=1)
+    return q_query.astype(np.float32), qd_query.astype(np.float32)
 
 
 def _resample_command(time: np.ndarray, qd: np.ndarray) -> np.ndarray:
@@ -237,11 +261,18 @@ def _check_one(table: np.lib.npyio.NpzFile, root: Path) -> None:
     """Recompute one stored command from its CSV."""
     row = int(np.where(table["path_ids"] == 3249)[0][0])
     csv_path = root / "Path_3249" / "KHU_Recommend" / "KHU_Collision_Risk_Analyze_Result.csv"
-    data = np.loadtxt(csv_path, delimiter=",", skiprows=1, usecols=[_TIME_COL, *_VEL_COLS])
-    raw = _resample_command(data[:, 0], data[:, 1:])
+    data = np.loadtxt(csv_path, delimiter=",", skiprows=1, usecols=_USECOLS)
+    raw = _resample_command(data[:, 0], data[:, 1 + ARM_COLUMNS :])
     got = table["actions"][row, : int(table["lengths"][row])]
     if not np.allclose(got, np.clip(raw, -1.0, 1.0), atol=1.0e-6):
         raise RuntimeError("Stored expert command does not match the resampled finite difference.")
+    if "q" not in table.files or "qd" not in table.files:
+        raise RuntimeError("Expert table is missing the joint path used to match the current state.")
+    q_grid, qd_grid = _resample_state(data[:, 0], data[:, 1 : 1 + ARM_COLUMNS], data[:, 1 + ARM_COLUMNS :])
+    if not np.allclose(table["q"][row, : q_grid.shape[0]], q_grid, atol=1.0e-5):
+        raise RuntimeError("Stored expert position does not match the resampled path.")
+    if not np.allclose(table["qd"][row, : qd_grid.shape[0]], qd_grid, atol=1.0e-5):
+        raise RuntimeError("Stored expert velocity does not match the resampled path.")
 
 
 if __name__ == "__main__":

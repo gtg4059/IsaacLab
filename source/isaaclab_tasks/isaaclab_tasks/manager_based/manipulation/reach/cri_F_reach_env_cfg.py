@@ -79,7 +79,8 @@ _ONE_SHOT_UNTIL = 48 * 4000
 # The filter and the tracking penalties switch together.
 _FILTER_ON_STEP = 48 * 8000
 # Expert BC weight is 0 until this step, then a flat 0.5.
-_EXPERT_BC_ON_STEP = 48 * 18000
+# The same step turns on the closed-loop command, the on-path mask, and the path weight.
+_EXPERT_BC_ON_STEP = _FILTER_ON_STEP
 # After the flat 0.5, the floor becomes 0. The 0.5 cap stays.
 _EXPERT_BC_RELEASE_STEP = 48 * 24000
 
@@ -380,8 +381,10 @@ class CRIFCurriculumCfg:
     the pose-tracking penalties go to 0. ``action_rate`` goes to 0, and a 10%
     step pays −1. ``ovf_rewind_bonus`` is −0.02, then −20, then 0.
     ``is_alive`` is 0, then −2, then −4. The expert loss weight is 0 until
-    iteration 12000, then a flat 0.5. At iteration 16000 the floor becomes 0
-    and the 0.5 cap stays.
+    the filter turns on, then a flat 0.5. From that step the expert command
+    follows the current arm state, the mask stays on the path and at the
+    path end, and each path has the same weight. At iteration 24000 the
+    floor becomes 0 and the 0.5 cap stays.
     """
 
     # −0.02 until iteration 4000, −20 until the filter turns on, then 0.
@@ -395,22 +398,22 @@ class CRIFCurriculumCfg:
                 "second_step": _FILTER_ON_STEP,
                 "initial_weight": -0.02,
                 "mid_weight": -20.0,
-                "final_weight": 0.0,
+                "final_weight": -20.0,
             },
         },
     )
-    cri_filter_enabled = CurrTerm(
-        func=mdp.modify_term_cfg,
-        params={
-            "address": "actions.arm_action.filter_enabled",
-            "modify_fn": mdp.reward_weight_step_by_step,
-            "modify_params": {
-                "switch_step": _FILTER_ON_STEP,
-                "initial_weight": 0.0,
-                "final_weight": 1.0,
-            },
-        },
-    )
+    # cri_filter_enabled = CurrTerm(
+    #     func=mdp.modify_term_cfg,
+    #     params={
+    #         "address": "actions.arm_action.filter_enabled",
+    #         "modify_fn": mdp.reward_weight_step_by_step,
+    #         "modify_params": {
+    #             "switch_step": _FILTER_ON_STEP,
+    #             "initial_weight": 0.0,
+    #             "final_weight": 1.0,
+    #         },
+    #     },
+    # )
     # Same step as cri_filter_enabled.
     end_effector_position_tracking_weight = CurrTerm(
         func=mdp.modify_term_cfg,
@@ -476,8 +479,9 @@ class CRIFCurriculumCfg:
             },
         },
     )
-    # Weight 0 until iteration 12000, then a flat 0.5. Listed before the release
-    # so a later step can drop the floor after this term writes 0.5.
+    # Weight 0 until the filter turns on, then a flat 0.5. The same step
+    # switches the expert command to the current arm state. Listed before the
+    # release so a later step can drop the floor after this term writes 0.5.
     expert_bc_enable = CurrTerm(
         func=mdp.expert_bc_enable_curriculum,
         params={

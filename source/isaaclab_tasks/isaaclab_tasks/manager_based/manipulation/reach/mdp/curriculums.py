@@ -546,9 +546,13 @@ class expert_bc_enable_curriculum(ManagerTermBase):
         if int(env.common_step_counter) < self._switch_step:
             command.cfg.expert_lambda_min = 0.0
             command.cfg.expert_lambda_max = 0.0
+            command.cfg.expert_closed_loop = False
+            command.cfg.expert_path_balance = False
             return 0.0
         command.cfg.expert_lambda_min = self._lambda_on
         command.cfg.expert_lambda_max = self._lambda_on
+        command.cfg.expert_closed_loop = True
+        command.cfg.expert_path_balance = True
         if not self._announced:
             print(f"[INFO] Expert BC on from step {self._switch_step} at weight {self._lambda_on}.")
             self._announced = True

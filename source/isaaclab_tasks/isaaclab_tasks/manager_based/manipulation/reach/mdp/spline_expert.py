@@ -9,6 +9,13 @@ A fraction of the resets that draw a new target spawn the arm at a spline
 start and set the target to that spline's end pose. Timeout and OVF keep
 the target and put the arm back at that start. The expert acceleration is
 exposed as an observation group the actor does not read.
+
+Until ``expert_closed_loop`` is set, the command is the sample at the
+wall-clock step. After that, the command is the sample nearest the current
+arm state, searched forward from the previous match. The mask stays on
+while that state is on the path, and at the path end until the episode
+resets. The mask value is ``1 / path length`` so each path has the same
+weight in the behavior-cloning average.
 """
 
 from __future__ import annotations
@@ -59,6 +66,10 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
         self._q0 = torch.as_tensor(table["q0"], device=device, dtype=torch.float32)
         self._qd0 = torch.as_tensor(table["qd0"], device=device, dtype=torch.float32)
         self._q_final = torch.as_tensor(table["q_final"], device=device, dtype=torch.float32)
+        if "q" not in table.files or "qd" not in table.files:
+            raise RuntimeError("Expert table is missing q and qd. Rebuild ur10_short_spline_expert.npz.")
+        self._q = torch.as_tensor(table["q"], device=device, dtype=torch.float32)
+        self._qd = torch.as_tensor(table["qd"], device=device, dtype=torch.float32)
         self._actions = torch.as_tensor(table["actions"], device=device, dtype=torch.float32)
         self._lengths = torch.as_tensor(table["lengths"], device=device, dtype=torch.long)
         self._times = torch.as_tensor(table["times"], device=device, dtype=torch.float32)
@@ -113,7 +124,7 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
 
     def advance_spline_step(self) -> None:
         """Count one environment step on envs that still follow a spline."""
-        if self._actions is None:
+        if self._actions is None or bool(self.cfg.expert_closed_loop):
             return
         active = self.path_id >= 0
         self.spline_step[active] += 1
@@ -126,15 +137,58 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
         active = self.path_id >= 0
         if not bool(active.any()):
             return out
+        if bool(self.cfg.expert_closed_loop):
+            command, mask = self._closed_loop_command(active)
+        else:
+            command, mask = self._clock_command(active)
+        out[active, :-1] = command
+        out[active, -1] = mask
+        return out
+
+    def _clock_command(self, active: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Wall-clock command. The mask is 1 while the step is inside the path."""
         index = self.path_id[active]
         step = self.spline_step[active]
         valid = step < self._lengths[index]
         step_c = step.clamp(min=0, max=self._actions.shape[1] - 1)
         command = self._actions[index, step_c]
         command = torch.where(valid.unsqueeze(-1), command, torch.zeros_like(command))
-        out[active, :-1] = command
-        out[active, -1] = valid.to(dtype=out.dtype)
-        return out
+        return command, valid.to(dtype=command.dtype)
+
+    def _closed_loop_command(self, active: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Nearest forward sample, held at the path end until the episode resets."""
+        env_ids = active.nonzero(as_tuple=False).flatten()
+        path = self.path_id[env_ids]
+        start = self.spline_step[env_ids]
+        length = self._lengths[path]
+        q_now = self.robot.data.joint_pos[env_ids][:, self._arm_ids]
+        qd_now = self.robot.data.joint_vel[env_ids][:, self._arm_ids]
+        best_idx = start.clamp(min=0)
+        best_idx = torch.minimum(best_idx, length)
+        best_dist = torch.full((env_ids.shape[0],), float("inf"), device=self.device)
+        window = int(self.cfg.expert_match_window)
+        step_dt = float(self._step_dt)
+        for offset in range(window + 1):
+            idx = torch.minimum(start + offset, length)
+            q_ref = self._q[path, idx]
+            qd_ref = self._qd[path, idx]
+            dist = torch.linalg.norm(q_now - q_ref, dim=-1)
+            dist = dist + torch.linalg.norm((qd_now - qd_ref) * step_dt, dim=-1)
+            better = dist < best_dist
+            best_dist = torch.where(better, dist, best_dist)
+            best_idx = torch.where(better, idx, best_idx)
+        self.spline_step[env_ids] = best_idx
+        at_end = best_idx >= length
+        on_path = best_dist <= float(self.cfg.expert_match_limit)
+        use = on_path | at_end
+        step_c = best_idx.clamp(min=0, max=self._actions.shape[1] - 1)
+        command = self._actions[path, step_c]
+        command = torch.where(at_end.unsqueeze(-1), torch.zeros_like(command), command)
+        command = torch.where(use.unsqueeze(-1), command, torch.zeros_like(command))
+        mask = use.to(dtype=command.dtype)
+        if bool(self.cfg.expert_path_balance):
+            mask = mask / length.to(dtype=command.dtype).clamp(min=1)
+        return command, mask
 
     def refresh_lambda(self) -> tuple[float, float]:
         """Median reach-time ratio over the stored window, then the expert weight."""
@@ -317,3 +371,15 @@ class SplineExpertPoseCommandCfg(UniformPoseTrigCommandCfg):
 
     expert_joint_names: tuple[str, ...] = _ARM_JOINTS
     """Arm joints, in the order of the expert table columns."""
+
+    expert_closed_loop: bool = False
+    """Match the expert command to the current arm state. Defaults to the wall clock."""
+
+    expert_path_balance: bool = False
+    """Weight each path equally in the behavior-cloning average."""
+
+    expert_match_window: int = 16
+    """Forward samples searched from the previous match."""
+
+    expert_match_limit: float = 0.50
+    """On-path limit of joint L2 plus velocity L2 times the step, in rad."""
