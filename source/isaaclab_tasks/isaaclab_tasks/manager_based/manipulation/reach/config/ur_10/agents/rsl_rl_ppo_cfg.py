@@ -61,8 +61,6 @@ class UR10ReachP2PPPORunnerCfg(UR10ReachPPORunnerCfg):
 class UR10ReachCRIFPPORunnerCfg(UR10ReachPPORunnerCfg):
     experiment_name = "reach_ur10_cri_f"
     # train.py applies these when ``--resume`` is set and the CLI does not name a run or file.
-    resume_load_run = "2026-12-21_20-39-14$"
-    resume_load_checkpoint = r"model_12000\.pt$"
 
     def __post_init__(self):
         self.algorithm = self.algorithm.replace(
