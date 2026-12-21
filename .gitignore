@@ -2,6 +2,8 @@
 **/cmake-build*/
 **/build*/
 **/*.so
+**/*.dll
+**/*.pyd
 **/*.log*
 
 # Omniverse

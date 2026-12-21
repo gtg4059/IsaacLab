@@ -53,17 +53,25 @@ for _p in (_ART_DIR, _LIB_DIR):
         sys.path.insert(0, str(_p))
 
 _torch_lib = Path(torch.__file__).resolve().parent / "lib"
-os.environ["LD_LIBRARY_PATH"] = ":".join(
-    p for p in (str(_LIB_DIR), str(_torch_lib), os.environ.get("LD_LIBRARY_PATH", "")) if p
-)
+if sys.platform == "win32":
+    os.environ["PATH"] = os.pathsep.join(
+        p for p in (str(_LIB_DIR), str(_torch_lib), os.environ.get("PATH", "")) if p
+    )
+else:
+    os.environ["LD_LIBRARY_PATH"] = ":".join(
+        p for p in (str(_LIB_DIR), str(_torch_lib), os.environ.get("LD_LIBRARY_PATH", "")) if p
+    )
 
 from sfd_setup import (  # noqa: E402
     apply_process_rt_hardening,
     apply_realtime_host_tuning,
     apply_spike_mitigation_env_early,
+    configure_cudacri,
     print_gpu_runtime_snapshot,
     restore_realtime_host,
 )
+
+configure_cudacri(_ART_DIR)
 from cri_realtime_monitor import (  # noqa: E402
     CriRealtimeMonitor,
     RealTimeBudgetConfig,

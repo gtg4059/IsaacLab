@@ -3,12 +3,14 @@
 articulation/__init__.py 맨 위 (ArticulationData import 전) 에 configure_cudacri 호출.
 
 lib/<major.minor>[-cu128]/ 번들 (예: lib/3.11, lib/3.12, lib/3.12-cu128) 에
-libcrypto++.so.8, libjsoncpp.so.25 등이 포함된다.
+Linux 는 libcrypto++.so.8, libjsoncpp.so.25, Windows 는 SFD_CoreService.dll, SafetyCore.dll,
+SafeticsFoundation.dll, tensorflowlite_c.dll, jsoncpp.dll, sfd_coreservice*.pyd 가 포함된다.
 configure_cudacri 는 Python 버전 + CUDA 태그(SFD_CUDACRI_CUDA / Isaac Sim)로 디렉터리를 고른다
-(구형 평탄 lib/ 도 허용).
+(구형 평탄 lib/ 도 허용). Windows 는 PATH 와 os.add_dll_directory 로 DLL 을 찾는다.
 TensorRT: Engine/.../model_fp16.engine 우선, deserialize 실패 시 같은 폴더 model.onnx 로 런타임 빌드.
 Isaac Sim: export SAFETICS_TRT_PREFER_ONNX=1 로 engine 건너뛰기 가능.
-cmake --build build --target isaaclab_deploy 로 patchelf 적용 lib/{3.11,3.11-cu128,3.12,3.12-cu128}/·Engine/ 을 IsaacLab articulation 에 배포. 3.11-cu128 은 3.11 빌드의 복제다.
+Windows 의 Linux engine 은 deserialize 에 실패할 수 있으므로 ONNX 런타임 빌드를 쓴다.
+cmake --build build --target isaaclab_deploy 로 lib/{3.11,3.11-cu128,3.12,3.12-cu128}/·Engine/ 을 IsaacLab articulation 에 배포. 3.11-cu128 은 3.11 빌드의 복제다.
 cmake --build build --target rlinf_deploy 로 같은 번들 + lib/3.11-cu128 + libsfd_compat.so 를 RLinf pick_place_cube_plate/cri 에 배포.
 
 Realtime tail-spike mitigation (SafeGiver SFD_CoreService_Test + Isaac host tuning):
@@ -51,6 +53,21 @@ _swap_disabled_by_us: bool = False
 _sched_fifo_applied: bool = False
 _sched_fifo_saved: tuple[int, int] | None = None  # (policy, priority)
 _mlockall_applied: bool = False
+_dll_directory_handles: list[object] = []
+
+
+def _is_windows() -> bool:
+    return sys.platform == "win32"
+
+
+def _sfd_module_globs() -> tuple[str, ...]:
+    if _is_windows():
+        return ("sfd_coreservice*.pyd", "sfd_coreservice*.dll")
+    return ("sfd_coreservice*.so",)
+
+
+def _dir_has_sfd_module(path: Path) -> bool:
+    return any(any(path.glob(pattern)) for pattern in _sfd_module_globs())
 
 
 def _process_rt_enabled() -> bool:
@@ -67,6 +84,8 @@ def try_mlockall() -> bool:
         return False
     if _mlockall_applied:
         return True
+    if _is_windows():
+        return False
     try:
         import ctypes
         import ctypes.util
@@ -804,7 +823,7 @@ def _explicit_cudacri_lib_dir() -> Path | None:
 
 
 def _is_isaac_sim_torch(torch_lib: Path) -> bool:
-    text = str(torch_lib)
+    text = str(torch_lib).replace("\\", "/").lower()
     return (
         "omni.isaac.ml_archive" in text
         or "/isaac-sim/" in text
@@ -850,11 +869,11 @@ def _resolve_cudacri_lib_dir(root: Path) -> Path:
     candidates.append(lib_root / version)
 
     for candidate in candidates:
-        if candidate.is_dir() and any(candidate.iterdir()):
+        if candidate.is_dir() and _dir_has_sfd_module(candidate):
             return candidate
 
     flat = lib_root
-    if flat.is_dir() and any(flat.glob("sfd_coreservice*.so")):
+    if flat.is_dir() and _dir_has_sfd_module(flat):
         return flat
 
     searched = ", ".join(str(p) for p in candidates)
@@ -866,22 +885,88 @@ def _resolve_cudacri_lib_dir(root: Path) -> Path:
     )
 
 
+def _cuda_runtime_lib_names() -> tuple[str, ...]:
+    if _is_windows():
+        return ("cudart64_12.dll", "cudart64_13.dll")
+    return ("libcudart.so.12", "libcudart.so.13")
+
+
+def _torch_runtime_lib_names() -> tuple[str, ...]:
+    if _is_windows():
+        return (
+            "cudart64_12.dll",
+            "cudart64_13.dll",
+            "c10.dll",
+            "c10_cuda.dll",
+            "torch_cpu.dll",
+            "torch_cuda.dll",
+            "torch.dll",
+            "torch_python.dll",
+        )
+    return (
+        "libcudart.so.12",
+        "libcudart.so.13",
+        "libc10.so",
+        "libc10_cuda.so",
+        "libtorch_cpu.so",
+        "libtorch_cuda.so",
+        "libtorch.so",
+        "libtorch_python.so",
+    )
+
+
+def _tensorrt_runtime_lib_names() -> tuple[str, ...]:
+    if _is_windows():
+        return (
+            "nvinfer.dll",
+            "nvinfer_10.dll",
+            "nvonnxparser.dll",
+            "nvonnxparser_10.dll",
+            "nvinfer_plugin.dll",
+            "nvinfer_plugin_10.dll",
+        )
+    return ("libnvinfer.so.10", "libnvonnxparser.so.10", "libnvinfer_plugin.so.10")
+
+
+def _dir_has_any_file(root: Path, names: tuple[str, ...]) -> bool:
+    return any((root / name).is_file() for name in names)
+
+
 def _torch_cuda_runtime_dir(torch_lib: Path) -> Path | None:
-    """Isaac Sim prebundle ships libcudart next to torch, not inside torch/lib."""
-    for candidate in (
-        torch_lib.parent.parent / "nvidia" / "cuda_runtime" / "lib",
-        torch_lib.parent / "nvidia" / "cuda_runtime" / "lib",
-    ):
-        root = candidate.resolve()
-        if (root / "libcudart.so.12").is_file() or (root / "libcudart.so.13").is_file():
+    """Isaac Sim prebundle ships the CUDA runtime next to torch, not always inside torch/lib."""
+    names = _cuda_runtime_lib_names()
+    candidates = [torch_lib]
+    if _is_windows():
+        candidates.extend(
+            (
+                torch_lib.parent.parent / "nvidia" / "cuda_runtime" / "bin",
+                torch_lib.parent / "nvidia" / "cuda_runtime" / "bin",
+                torch_lib.parent.parent / "nvidia" / "cuda_runtime" / "lib",
+                torch_lib.parent / "nvidia" / "cuda_runtime" / "lib",
+            )
+        )
+        cuda_path = os.environ.get("CUDA_PATH", "").strip()
+        if cuda_path:
+            candidates.append(Path(cuda_path) / "bin")
+    else:
+        candidates.extend(
+            (
+                torch_lib.parent.parent / "nvidia" / "cuda_runtime" / "lib",
+                torch_lib.parent / "nvidia" / "cuda_runtime" / "lib",
+            )
+        )
+    for candidate in candidates:
+        root = candidate.expanduser().resolve()
+        if root.is_dir() and _dir_has_any_file(root, names):
             return root
     return None
 
 
 def _tensorrt_lib_dirs() -> list[Path]:
-    """TensorRT 10 dirs: env override, then Docker apt path, then optional pip/host caches."""
+    """TensorRT 10 dirs: env override, then OS library path, then optional pip/host caches."""
     found: list[Path] = []
     seen: set[str] = set()
+    markers = _tensorrt_runtime_lib_names()[:2] if _is_windows() else ("libnvinfer.so.10",)
 
     def _add(path: Path | None) -> None:
         if path is None:
@@ -890,23 +975,42 @@ def _tensorrt_lib_dirs() -> list[Path]:
         key = str(root)
         if key in seen or not root.is_dir():
             return
-        if not (root / "libnvinfer.so.10").is_file():
+        if not _dir_has_any_file(root, markers) and not _dir_has_any_file(root, _tensorrt_runtime_lib_names()):
+            lib_child = root / "lib"
+            bin_child = root / "bin"
+            if lib_child.is_dir() and _dir_has_any_file(lib_child, _tensorrt_runtime_lib_names()):
+                root = lib_child.resolve()
+                key = str(root)
+            elif bin_child.is_dir() and _dir_has_any_file(bin_child, _tensorrt_runtime_lib_names()):
+                root = bin_child.resolve()
+                key = str(root)
+            else:
+                return
+        if key in seen or not root.is_dir():
             return
         seen.add(key)
         found.append(root)
 
-    for env_key in ("SFD_TENSORRT_LIB_DIR", "TENSORRT_LIB_DIR"):
+    for env_key in ("SFD_TENSORRT_LIB_DIR", "TENSORRT_LIB_DIR", "TENSORRT_ROOT"):
         env = os.environ.get(env_key)
         if env:
             _add(Path(env))
 
-    # Isaac Lab Arena docker/setup/install_tensorrt.sh installs here.
-    for candidate in (
-        Path("/usr/lib/x86_64-linux-gnu"),
-        Path("/usr/lib64"),
-        Path("/usr/lib"),
-    ):
-        _add(candidate)
+    if _is_windows():
+        for candidate in (
+            Path("C:/TensorRT/lib"),
+            Path("C:/TensorRT/bin"),
+            Path("C:/Program Files/NVIDIA GPU Computing Toolkit/TensorRT/lib"),
+        ):
+            _add(candidate)
+    else:
+        # Isaac Lab Arena docker/setup/install_tensorrt.sh installs here.
+        for candidate in (
+            Path("/usr/lib/x86_64-linux-gnu"),
+            Path("/usr/lib64"),
+            Path("/usr/lib"),
+        ):
+            _add(candidate)
 
     try:
         import tensorrt_libs  # type: ignore[import-not-found]
@@ -919,14 +1023,29 @@ def _tensorrt_lib_dirs() -> list[Path]:
 
 
 def _preload_runtime_libs(paths: list[Path]) -> None:
-    """``RTLD_GLOBAL`` preload. Changing LD_LIBRARY_PATH in-process is not enough for dlopen."""
+    """Load dependent libraries before importing sfd_coreservice."""
     import ctypes
 
     for path in paths:
         if not path.is_file():
             continue
         try:
-            ctypes.CDLL(str(path), mode=ctypes.RTLD_GLOBAL)
+            if _is_windows():
+                ctypes.CDLL(str(path))
+            else:
+                ctypes.CDLL(str(path), mode=ctypes.RTLD_GLOBAL)
+        except OSError:
+            continue
+
+
+def _register_windows_dll_directories(paths: list[Path]) -> None:
+    if not _is_windows() or not hasattr(os, "add_dll_directory"):
+        return
+    for path in paths:
+        if not path.is_dir():
+            continue
+        try:
+            _dll_directory_handles.append(os.add_dll_directory(str(path)))
         except OSError:
             continue
 
@@ -951,26 +1070,21 @@ def configure_cudacri(cudacri_dir: str | Path) -> Path:
     extra_dirs.extend(_tensorrt_lib_dirs())
 
     path_entries = [str(p) for p in extra_dirs if p.is_dir()]
-    previous = os.environ.get("LD_LIBRARY_PATH", "")
-    os.environ["LD_LIBRARY_PATH"] = ":".join(p for p in (*path_entries, previous) if p)
+    if _is_windows():
+        previous = os.environ.get("PATH", "")
+        os.environ["PATH"] = os.pathsep.join(p for p in (*path_entries, previous) if p)
+        _register_windows_dll_directories([Path(p) for p in path_entries])
+    else:
+        previous = os.environ.get("LD_LIBRARY_PATH", "")
+        os.environ["LD_LIBRARY_PATH"] = ":".join(p for p in (*path_entries, previous) if p)
 
     preload: list[Path] = []
-    for name in (
-        "libcudart.so.12",
-        "libcudart.so.13",
-        "libc10.so",
-        "libc10_cuda.so",
-        "libtorch_cpu.so",
-        "libtorch_cuda.so",
-        "libtorch.so",
-        "libtorch_python.so",
-    ):
+    for name in _torch_runtime_lib_names():
         preload.append(torch_lib / name)
         if cuda_rt is not None:
             preload.append(cuda_rt / name)
     for trt_dir in _tensorrt_lib_dirs():
-        preload.append(trt_dir / "libnvinfer.so.10")
-        preload.append(trt_dir / "libnvonnxparser.so.10")
-        preload.append(trt_dir / "libnvinfer_plugin.so.10")
+        for name in _tensorrt_runtime_lib_names():
+            preload.append(trt_dir / name)
     _preload_runtime_libs(preload)
     return lib_dir
