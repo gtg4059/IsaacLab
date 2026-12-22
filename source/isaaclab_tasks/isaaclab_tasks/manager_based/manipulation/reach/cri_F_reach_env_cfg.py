@@ -80,9 +80,9 @@ _ONE_SHOT_UNTIL = 48 * 4000
 _FILTER_ON_STEP = 48 * 8000
 # Expert BC weight is 0 until this step, then the configured flat weight.
 # The same step turns on the time-aligned expert command and the path weight.
-_EXPERT_BC_ON_STEP = _FILTER_ON_STEP
+_EXPERT_BC_ON_STEP = 48 * 16000
 # After the flat 0.5, the floor becomes 0. The 0.5 cap stays.
-_EXPERT_BC_RELEASE_STEP = 48 * 24000
+# _EXPERT_BC_RELEASE_STEP = 48 * 24000
 
 
 def _deactivate_colliders(prim_path: str, keep_suffixes: tuple[str, ...] = ()) -> int:
@@ -490,14 +490,14 @@ class CRIFCurriculumCfg:
             "lambda_on": 0.5,
         },
     )
-    # At this step the expert floor becomes 0. The 0.5 cap stays.
-    expert_bc_release = CurrTerm(
-        func=mdp.expert_bc_release_curriculum,
-        params={
-            "switch_step": _EXPERT_BC_RELEASE_STEP,
-            "command_name": "ee_pose",
-        },
-    )
+    # # At this step the expert floor becomes 0. The 0.5 cap stays.
+    # expert_bc_release = CurrTerm(
+    #     func=mdp.expert_bc_release_curriculum,
+    #     params={
+    #         "switch_step": _EXPERT_BC_RELEASE_STEP,
+    #         "command_name": "ee_pose",
+    #     },
+    # )
 
 
 def apply_cri_f(cfg, *, joint_names: list[str], ee_body: str, arm_links: list[str] | tuple[str, ...]) -> None:
