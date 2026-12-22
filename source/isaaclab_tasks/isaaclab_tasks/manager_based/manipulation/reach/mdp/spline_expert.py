@@ -62,7 +62,6 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
         self._actions = None
         self._goals_ready = False
         self._scale_checked = False
-        self._defer_fk = False
         fraction = float(cfg.expert_fraction)
         if fraction <= 0.0:
             return
@@ -104,13 +103,7 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
             keep = self._keep_failed_command(env_ids_t)
         else:
             keep = None
-        # Parent reset resamples and would forward once. Restore can write the
-        # kept spawn after that, so this reset forwards one time at the end.
-        self._defer_fk = True
-        try:
-            extras = super().reset(env_ids)
-        finally:
-            self._defer_fk = False
+        extras = super().reset(env_ids)
         if self._actions is None:
             return extras
         if keep is not None and bool(keep.any()):
@@ -130,9 +123,8 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
         self._check_scale()
         self._ensure_goals()
         self._assign_new(self._env_ids(env_ids))
-        if not self._defer_fk:
-            self._env.sim.forward()
-            self.robot.update(self._env.physics_dt)
+        self._env.sim.forward()
+        self.robot.update(self._env.physics_dt)
 
     def advance_spline_step(self) -> None:
         """Count one environment step on envs that still follow a spline."""
