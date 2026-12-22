@@ -296,7 +296,8 @@ class CRIFRewardsCfg:
             "asset_cfg": SceneEntityCfg("robot", body_names="ee_link"),
             "max_distance": 0.05,
             "max_angle_rad": 0.05,
-            "max_lin_vel": float("inf"),
+            "max_lin_vel": 0.2,
+            "max_ang_vel": 0.2,
             "hold_square_max": 1,
         },
     )

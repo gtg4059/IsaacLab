@@ -48,10 +48,11 @@ def reach_success_criteria(
     max_ang_acc: float = float("inf"),
     command_b: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Boolean (num_envs,): EE meets pose and combined-twist tolerances.
+    """Boolean (num_envs,): EE meets pose, linear-speed, and angular-speed tolerances.
 
-    Twist is Jawale's ``||(v, ω)||_2`` vs ``max_lin_vel``. Acceleration
-    limits default to disabled (``inf``).
+    ``max_lin_vel`` is ``||v||_2``. ``max_ang_vel`` is ``||ω||_2``.
+    If ``max_ang_vel`` is None, it equals ``max_lin_vel``.
+    Acceleration limits default to disabled (``inf``).
     """
     asset: RigidObject = env.scene[asset_cfg.name]
     command = command_b if command_b is not None else env.command_manager.get_command(command_name)
@@ -69,11 +70,11 @@ def reach_success_criteria(
     quat_err_rad = quat_error_magnitude(curr_quat_w, des_quat_w)
     lin_spd = torch.norm(asset.data.body_lin_vel_w[:, bid, :], dim=-1)
     ang_spd = torch.norm(asset.data.body_ang_vel_w[:, bid, :], dim=-1)
-    # Jawale: ||(v, ω)||_2. ``max_ang_vel`` is unused; keep it equal to ``max_lin_vel``.
-    twist = torch.sqrt(lin_spd.square() + ang_spd.square())
+    if max_ang_vel is None:
+        max_ang_vel = max_lin_vel
 
     pose_ok = torch.logical_and(distance <= max_distance, quat_err_rad <= max_angle_rad)
-    vel_ok = twist <= max_lin_vel
+    vel_ok = torch.logical_and(lin_spd <= max_lin_vel, ang_spd <= max_ang_vel)
     ok = torch.logical_and(pose_ok, vel_ok)
     if math.isfinite(max_lin_acc) or math.isfinite(max_ang_acc):
         lin_acc = torch.norm(asset.data.body_lin_acc_w[:, bid, :], dim=-1)
