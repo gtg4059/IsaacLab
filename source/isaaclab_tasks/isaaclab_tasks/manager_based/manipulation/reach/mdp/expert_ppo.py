@@ -33,6 +33,7 @@ class ExpertPPO(PPO):
         mean_rnd_loss = 0.0 if self.rnd else None
         mean_symmetry_loss = 0.0 if self.symmetry else None
         lam, ratio = self._expert_lambda()
+        log_bc_once = lam <= 0.0
 
         if self.actor.is_recurrent or self.critic.is_recurrent:
             generator = self.storage.recurrent_mini_batch_generator(self.num_mini_batches, self.num_learning_epochs)
@@ -104,9 +105,15 @@ class ExpertPPO(PPO):
                 value_loss = (batch.returns - values).pow(2).mean()
 
             loss = surrogate_loss + self.value_loss_coef * value_loss - self.entropy_coef * entropy.mean()
-            bc_loss = self._expert_bc_loss(batch.observations, original_batch_size)
             if lam > 0.0:
+                bc_loss = self._expert_bc_loss(batch.observations, original_batch_size)
                 loss = loss + lam * bc_loss
+            elif log_bc_once:
+                with torch.no_grad():
+                    bc_loss = self._expert_bc_loss(batch.observations, original_batch_size)
+                log_bc_once = False
+            else:
+                bc_loss = None
 
             if self.symmetry:
                 if not self.symmetry["use_data_augmentation"]:
@@ -151,7 +158,10 @@ class ExpertPPO(PPO):
             mean_value_loss += value_loss.item()
             mean_surrogate_loss += surrogate_loss.item()
             mean_entropy += entropy.mean().item()
-            mean_bc_loss += float(bc_loss.detach())
+            if bc_loss is not None and lam > 0.0:
+                mean_bc_loss += float(bc_loss.detach())
+            elif bc_loss is not None:
+                mean_bc_loss = float(bc_loss.detach())
             if mean_rnd_loss is not None:
                 mean_rnd_loss += rnd_loss.item()
             if mean_symmetry_loss is not None:
@@ -161,7 +171,8 @@ class ExpertPPO(PPO):
         mean_value_loss /= num_updates
         mean_surrogate_loss /= num_updates
         mean_entropy /= num_updates
-        mean_bc_loss /= num_updates
+        if lam > 0.0:
+            mean_bc_loss /= num_updates
         if mean_rnd_loss is not None:
             mean_rnd_loss /= num_updates
         if mean_symmetry_loss is not None:

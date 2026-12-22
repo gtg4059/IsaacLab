@@ -607,7 +607,7 @@ class Articulation(AssetBase):
         # Need to invalidate the buffer to trigger the update with the new root pose.
         self._data._body_com_vel_w.timestamp = -1.0
         self._data._body_link_vel_w.timestamp = -1.0
-        self._data._body_com_pose_b.timestamp = -1.0
+        # Link-frame COM does not change with the joint write.
         self._data._body_com_pose_w.timestamp = -1.0
         self._data._body_link_pose_w.timestamp = -1.0
 

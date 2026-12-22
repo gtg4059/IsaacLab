@@ -436,6 +436,8 @@ def randomize_rigid_body_com(
 
     # Set the new coms
     asset.root_physx_view.set_coms(coms, env_ids)
+    asset.data._body_com_pose_b.timestamp = -1.0
+    asset.data._body_com_pose_w.timestamp = -1.0
 
 
 def randomize_rigid_body_collider_offsets(

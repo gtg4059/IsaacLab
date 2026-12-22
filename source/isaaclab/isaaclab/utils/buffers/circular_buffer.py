@@ -39,6 +39,7 @@ class CircularBuffer:
         self._ALL_INDICES = torch.arange(batch_size, device=device)
 
         # max length tensor for comparisons
+        self._max_length = int(max_len)
         self._max_len = torch.full((batch_size,), max_len, dtype=torch.int, device=device)
         # number of data pushes passed since the last call to :meth:`reset`
         self._num_pushes = torch.zeros(batch_size, dtype=torch.long, device=device)
@@ -65,7 +66,7 @@ class CircularBuffer:
     @property
     def max_length(self) -> int:
         """The maximum length of the ring buffer."""
-        return int(self._max_len[0].item())
+        return self._max_length
 
     @property
     def current_length(self) -> torch.Tensor:
@@ -139,10 +140,10 @@ class CircularBuffer:
         self._pointer = (self._pointer + 1) % self.max_length
         # add the new data to the last layer
         self._buffer[self._pointer] = data
-        # Check for batches with zero pushes and initialize all values in batch to first append
+        # First push fills the whole history. Masked write is a no-op when no
+        # batch is on its first push, and it does not sync the GPU.
         is_first_push = self._num_pushes == 0
-        if torch.any(is_first_push):
-            self._buffer[:, is_first_push] = data[is_first_push]
+        self._buffer[:, is_first_push] = data[is_first_push]
         # increment number of number of pushes for all batches
         self._num_pushes += 1
 
