@@ -47,6 +47,8 @@ Launch from the IsaacLab repo root:
 * Play UR10: ``./isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/play.py --task Isaac-Reach-UR10-CRI-F-Play-v0 --num_envs 1``
 * Train UR10, drive integrates the acceleration: ``./isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/train.py --task Isaac-Reach-UR10-CRI-F-Acc-v0``
 * Play that plant: ``./isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/play.py --task Isaac-Reach-UR10-CRI-F-Acc-Play-v0 --num_envs 1``
+* Train UR10 velocity plant: ``./isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/train.py --task Isaac-Reach-UR10-CRI-F-Vel-v0``
+* Play that plant: ``./isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/play.py --task Isaac-Reach-UR10-CRI-F-Vel-Play-v0 --num_envs 1``
 * Train Franka: ``./isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/train.py --task Isaac-Reach-Franka-CRI-F-v0``
 * Play Franka: ``./isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/play.py --task Isaac-Reach-Franka-CRI-F-Play-v0 --num_envs 1``
 """
@@ -531,6 +533,34 @@ def apply_cri_f(cfg, *, joint_names: list[str], ee_body: str, arm_links: list[st
     cfg.observations.policy.link_lin_vel.params["asset_cfg"].body_names = list(arm_links)
     cfg.events.resample_ee_pose_on_reach.params["asset_cfg"].body_names = [ee_body]
     # A timeout is a new episode, so it draws a new arm. An OVF rewind does not.
+    cfg.events.reset_robot_joints.params["keep_failed_spawn"] = False
+
+
+def apply_cri_f_vel(cfg, *, joint_names: list[str], ee_body: str, arm_links: list[str] | tuple[str, ...]) -> None:
+    """Send a joint-velocity command through the library CRI filter.
+
+    The policy output is joint velocity. ``scale`` is 2 rad/s. ``run_cri_filter``
+    takes that velocity, and with the filter on the library QP returns ``qd_cmd``.
+    ``filter_enabled`` stays false until play turns it on. ``ee_body`` and
+    ``arm_links`` replace the observation and reach-resample defaults.
+    """
+    cfg.actions.arm_action = mdp.JointVelocityCriFilterActionCfg(
+        asset_name="robot",
+        joint_names=list(joint_names),
+        scale=2.0,
+        use_default_offset=False,
+        cri_limit=0.96,
+        realized_cri_limit=0.96,
+        direction_gain=0.9,
+        speed_enabled=False,
+        strong_cri=0.92,
+        strong_target=0.0095,
+        filter_enabled=False,
+        hard_scale_check=True,
+    )
+    cfg.observations.policy.ee_pose_error.params["asset_cfg"].body_names = [ee_body]
+    cfg.observations.policy.link_lin_vel.params["asset_cfg"].body_names = list(arm_links)
+    cfg.events.resample_ee_pose_on_reach.params["asset_cfg"].body_names = [ee_body]
     cfg.events.reset_robot_joints.params["keep_failed_spawn"] = False
 
 

@@ -87,6 +87,22 @@ class UR10ReachCRIFAccPPORunnerCfg(UR10ReachCRIFPPORunnerCfg):
 
 
 @configclass
+class UR10ReachCRIFVelPPORunnerCfg(UR10ReachCRIFPPORunnerCfg):
+    """Same PPO setup as CRI-F. Logs stay in a separate run directory."""
+
+    experiment_name = "reach_ur10_cri_f_vel"
+    resume_load_run = None
+    resume_load_checkpoint = None
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.experiment_name = "reach_ur10_cri_f_vel"
+        self.algorithm = self.algorithm.replace(class_name="PPO")
+        self.resume_load_run = None
+        self.resume_load_checkpoint = None
+
+
+@configclass
 class UR10ReachSIMPNetPPORunnerCfg(UR10ReachPPORunnerCfg):
     """PPO runner whose actor is the SIMPNet trunk. The critic stays an MLP."""
 

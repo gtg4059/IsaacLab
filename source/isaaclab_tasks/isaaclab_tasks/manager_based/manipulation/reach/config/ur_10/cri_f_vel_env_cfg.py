@@ -1,0 +1,69 @@
+# Copyright (c) 2022-2026, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
+# All rights reserved.
+#
+# SPDX-License-Identifier: BSD-3-Clause
+
+"""UR10 CRI-F reach whose policy command is joint velocity.
+
+The parent scene is the CRI-F UR10 reach. This plant writes the sent velocity
+onto a stiffness-0, damping-1e25 drive. ``run_cri_filter`` certifies
+``q + qd_cmd * dt`` at that velocity. The short-spline expert stays off:
+its table scale is the acceleration plant's 7.5 rad/s².
+"""
+
+from isaaclab.utils import configclass
+
+import isaaclab_tasks.manager_based.manipulation.reach.mdp as mdp
+from isaaclab_tasks.manager_based.manipulation.reach.cri_F_reach_env_cfg import (
+    apply_cri_f_play,
+    apply_cri_f_vel,
+)
+
+from .cri_f_env_cfg import UR10CRIFReachEnvCfg, _ur10_json_output_limits
+
+
+@configclass
+class UR10CRIFVelReachEnvCfg(UR10CRIFReachEnvCfg):
+    """UR10 CRI-F with a joint-velocity drive and the library velocity QP."""
+
+    def __post_init__(self):
+        super().__post_init__()
+        speed_limit, effort_limit, _position_stop = _ur10_json_output_limits()
+        # UR10_CFG tracks a velocity target with this damping. The torque plant
+        # set damping to 0 so the inverse-dynamics torque was the only joint force.
+        self.scene.robot.actuators["arm"] = self.scene.robot.actuators["arm"].replace(
+            stiffness=0.0,
+            damping=1e25,
+        )
+        apply_cri_f_vel(
+            self,
+            joint_names=[".*"],
+            ee_body="ee_link",
+            arm_links=mdp.UR10_ARM_LINK_NAMES,
+        )
+        # Write the certified velocity onto the joints before the physics step.
+        self.actions.arm_action.match_dll_velocity = True
+        # PhysX keeps the pose it integrated. The certificate is not written back.
+        self.actions.arm_action.commit_pose = False
+        self.actions.arm_action.joint_speed_limit = speed_limit
+        self.actions.arm_action.joint_effort_limit = effort_limit
+        # Expert actions in the table are accelerations at scale 7.5.
+        self.commands.ee_pose.expert_fraction = 0.0
+        self.commands.ee_pose.expert_lambda_max = 0.0
+        self.commands.ee_pose.expert_lambda_min = 0.0
+
+
+@configclass
+class UR10CRIFVelReachEnvCfg_PLAY(UR10CRIFVelReachEnvCfg):
+    """Play for :class:`UR10CRIFVelReachEnvCfg`. One env, filter on, no pose write-back."""
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.scene.num_envs = 1
+        self.scene.env_spacing = 2.5
+        self.viewer.eye = (4.5, 4.5, 4.5)
+        self.observations.policy.enable_corruption = False
+        self.commands.ee_pose.debug_vis = True
+        apply_cri_f_play(self)
+        self.actions.arm_action.match_dll_velocity = True
+        self.actions.arm_action.commit_pose = False
