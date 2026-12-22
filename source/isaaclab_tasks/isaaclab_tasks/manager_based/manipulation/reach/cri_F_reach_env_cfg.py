@@ -82,7 +82,7 @@ _ONE_SHOT_UNTIL = 48 * 4000
 _FILTER_ON_STEP = 48 * 8000
 # Expert BC weight is 0 until this step, then the configured flat weight.
 # The same step turns on the time-aligned expert command and the path weight.
-_EXPERT_BC_ON_STEP = 48 * 16000
+_EXPERT_BC_ON_STEP = 48 * 8000
 # After the flat 0.5, the floor becomes 0. The 0.5 cap stays.
 # _EXPERT_BC_RELEASE_STEP = 48 * 24000
 
