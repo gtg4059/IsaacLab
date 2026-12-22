@@ -864,14 +864,18 @@ class ArticulationData:
 
         This quantity is the pose of the center of mass frame of the rigid body relative to the body's link frame.
         The orientation is provided in (w, x, y, z) format.
+
+        The link-frame COM does not change with the physics step. It is read
+        again only when the cache is empty or a COM write marks the timestamp
+        negative.
         """
-        if self._body_com_pose_b.timestamp < self._sim_timestamp:
+        if self._body_com_pose_b.data is None or self._body_com_pose_b.timestamp < 0.0:
             # read data from simulation
             pose = self._root_physx_view.get_coms().to(self.device)
             pose[..., 3:7] = math_utils.convert_quat(pose[..., 3:7], to="wxyz")
             # set the buffer data and timestamp
             self._body_com_pose_b.data = pose
-            self._body_com_pose_b.timestamp = self._sim_timestamp
+        self._body_com_pose_b.timestamp = self._sim_timestamp
 
         return self._body_com_pose_b.data
 
@@ -2623,7 +2627,9 @@ class ArticulationData:
         else:
             self._cri_filter_q.copy_(q_in)
         self._store_cri_output_buffers(judged)
-        self._replace_changed_accel_cri(qd_rl, qd_cmd)
+        # Filter-off keeps qd_cmd = qd_RL, so the extra AtMotionState cannot fire.
+        if solver_enabled is not False:
+            self._replace_changed_accel_cri(qd_rl, qd_cmd)
         self._CRI.timestamp = self._sim_timestamp
         self._clear_cri_dirty()
         return self._CRI_float.data, self._cri_filter_delta, qd_cmd

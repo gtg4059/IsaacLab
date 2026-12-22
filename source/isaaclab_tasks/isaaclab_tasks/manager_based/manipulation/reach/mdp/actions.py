@@ -634,15 +634,7 @@ class JointAccelerationCriFilterAction(JointVelocityCriFilterAction):
         self._q_start: torch.Tensor | None = None
         self._qd_start: torch.Tensor | None = None
         self._tau_cmd: torch.Tensor | None = None
-
-    def process_actions(self, actions: torch.Tensor):
-        command_manager = getattr(self._env, "command_manager", None)
-        if command_manager is not None and "ee_pose" in command_manager.active_terms:
-            term = command_manager.get_term("ee_pose")
-            advance = getattr(term, "advance_spline_step", None)
-            if advance is not None:
-                advance()
-        super().process_actions(actions)
+        self._column_cache: torch.Tensor | None = None
 
     def _integrate_acceleration(
         self, qdd: torch.Tensor
@@ -680,10 +672,16 @@ class JointAccelerationCriFilterAction(JointVelocityCriFilterAction):
 
     def _controlled_columns(self, n_dof: int) -> torch.Tensor:
         """Joint indices this action commands. A full-arm action is every column."""
+        cached = self._column_cache
+        if isinstance(cached, torch.Tensor):
+            return cached
         ids = self._joint_ids
         if isinstance(ids, slice):
-            return torch.arange(n_dof, device=self.device)
-        return torch.as_tensor(list(ids), device=self.device, dtype=torch.long)
+            columns = torch.arange(n_dof, device=self.device)
+        else:
+            columns = torch.as_tensor(list(ids), device=self.device, dtype=torch.long)
+        self._column_cache = columns
+        return columns
 
     def _full_speed_limit(self, n_dof: int) -> torch.Tensor | None:
         """Speed box on the full articulation. Joints this action does not command stay open."""
@@ -728,6 +726,12 @@ class JointAccelerationCriFilterAction(JointVelocityCriFilterAction):
         return torch.where(changed.unsqueeze(-1), rebuilt, tau)
 
     def process_actions(self, actions: torch.Tensor):
+        command_manager = getattr(self._env, "command_manager", None)
+        if command_manager is not None and "ee_pose" in command_manager.active_terms:
+            term = command_manager.get_term("ee_pose")
+            advance = getattr(term, "advance_spline_step", None)
+            if advance is not None:
+                advance()
         super(JointVelocityCriFilterAction, self).process_actions(actions)
         enabled = bool(self.cfg.filter_enabled)
         self._tau_cmd = None
@@ -736,13 +740,28 @@ class JointAccelerationCriFilterAction(JointVelocityCriFilterAction):
         if bool(self._asset.data.cri_filter_enabled):
             self._asset.data.set_cri_filter_enabled(False)
         q_dll, qd_rl, q_start, qd_start = self._integrate_acceleration(self._processed_actions)
-        cri_pre, delta, qd_cmd = self._asset.data.apply_cri_filter(
-            qd_rl,
-            q_in=q_dll,
-            q_start=q_start,
-            qd_start=qd_start,
-            solver_enabled=False,
-        )
+        if not enabled:
+            # Certify the torque that will be sent. Aligning after a policy-command
+            # forward would otherwise call AtMotionState again on the same batch.
+            self._qd_cmd.copy_(qd_rl[:, self._joint_ids].to(dtype=self._qd_cmd.dtype))
+            self._align_prediction_with_sent_torque(store_certificate=False)
+            qd_sent = qd_rl.detach().clone()
+            qd_sent[:, self._joint_ids] = self._qd_cmd.to(dtype=qd_sent.dtype)
+            cri_pre, delta, qd_cmd = self._asset.data.apply_cri_filter(
+                qd_sent,
+                q_in=q_dll,
+                q_start=q_start,
+                qd_start=qd_start,
+                solver_enabled=False,
+            )
+        else:
+            cri_pre, delta, qd_cmd = self._asset.data.apply_cri_filter(
+                qd_rl,
+                q_in=q_dll,
+                q_start=q_start,
+                qd_start=qd_start,
+                solver_enabled=False,
+            )
         if enabled:
             n_dof = int(q_start.shape[-1])
             qdd = torch.zeros(self.num_envs, n_dof, device=self.device, dtype=torch.float64)
@@ -774,8 +793,8 @@ class JointAccelerationCriFilterAction(JointVelocityCriFilterAction):
             self._asset.data._write_hard_scaled_rows(
                 torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
             )
-        self._qd_cmd.copy_(qd_cmd[:, self._joint_ids].to(dtype=self._qd_cmd.dtype))
         if enabled:
+            self._qd_cmd.copy_(qd_cmd[:, self._joint_ids].to(dtype=self._qd_cmd.dtype))
             self._tau_cmd = tau[:, self._joint_ids].to(dtype=self._qd_cmd.dtype)
         self._last_cbf_alpha = float(self._asset.data.cri_filter_cbf_alpha)
         self._last_approach_limit = float(self._asset.data.cri_filter_approach_limit)
@@ -867,12 +886,14 @@ class JointAccelerationCriFilterAction(JointVelocityCriFilterAction):
         held = torch.maximum(torch.minimum(qd_end, high), low)
         return torch.where(inside, held, inward)
 
-    def _align_prediction_with_sent_torque(self) -> torch.Tensor:
+    def _align_prediction_with_sent_torque(self, store_certificate: bool = True) -> torch.Tensor:
         """Arm torque that will be sent, and the prediction of that torque.
 
         The stored end velocity becomes ``qd_start + qdd * dt`` with
         ``qdd = M^{-1}(τ - C - G)`` of the clipped torque. Joint position and
-        velocity in PhysX are left unchanged.
+        velocity in PhysX are left unchanged. ``store_certificate`` writes
+        ``AtMotionState`` when that end velocity changed. The filter-off path
+        leaves it false and forwards the sent command once.
         """
         dt = float(self._asset.data.cbf_dt())
         q_start = self._q_start
@@ -907,7 +928,7 @@ class JointAccelerationCriFilterAction(JointVelocityCriFilterAction):
         self._qd_cmd.copy_(qd_pred.to(dtype=self._qd_cmd.dtype))
         arm_tau = tau[:, self._joint_ids].to(dtype=self._qd_cmd.dtype)
         self._tau_cmd = arm_tau
-        if bool(changed.any()):
+        if store_certificate and bool(changed.any()):
             self._store_sent_step_certificate(q_start, qd_pred, dt)
         return arm_tau
 
@@ -929,7 +950,10 @@ class JointAccelerationCriFilterAction(JointVelocityCriFilterAction):
 
         PhysX is not given that predicted pose. It integrates this torque.
         """
-        effort = self._align_prediction_with_sent_torque()
+        if (not bool(self.cfg.filter_enabled)) and self._tau_cmd is not None:
+            effort = self._tau_cmd
+        else:
+            effort = self._align_prediction_with_sent_torque()
         if self.cfg.commit_pose or os.environ.get("SFD_CRI_STEP_COMPARE") or os.environ.get("SFD_CRI_ERROR_TINT"):
             self._q_at_command = self._asset.data.joint_pos[:, self._joint_ids].clone()
         self._asset.set_joint_effort_target(effort, joint_ids=self._joint_ids)

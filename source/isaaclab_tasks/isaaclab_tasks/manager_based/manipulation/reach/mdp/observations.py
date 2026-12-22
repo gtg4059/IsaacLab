@@ -381,9 +381,9 @@ def cri_filter_pre(
     if length is None:
         return torch.zeros_like(cri)
     first = length == 0
-    if torch.any(first):
-        cri = cri.clone()
-        cri[first] = 0
+    # masked fill keeps the held certificate intact. ``torch.any`` would sync the GPU every step.
+    cri = cri.clone()
+    cri[first] = 0
     return cri
 
 
