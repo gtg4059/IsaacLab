@@ -3,11 +3,13 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""PPO with a masked squared error between the actor mean and a spline command.
+"""PPO with a masked squared error on the joint angle one control step ahead.
 
-The expert command rides in the ``expert`` observation group, which is not
-part of the actor or the critic. A mini-batch keeps that group beside the
-policy observation, so the shuffle does not split the pair.
+The expert group carries the current arm angle, the current arm velocity,
+the c-spline angle at the end of the step, and a mask. The actor mean is
+the joint acceleration command. The loss integrates that command for one
+step and compares the predicted angle with the c-spline angle. The actor
+and the critic do not read the expert group.
 """
 
 from __future__ import annotations
@@ -19,7 +21,7 @@ from rsl_rl.algorithms.ppo import PPO
 
 
 class ExpertPPO(PPO):
-    """PPO update plus ``lambda * MSE(mean action, expert action)`` on masked steps."""
+    """PPO update plus ``lambda * MSE(predicted joint angle, spline joint angle)``."""
 
     spline_command = None
 
@@ -188,19 +190,26 @@ class ExpertPPO(PPO):
 
     def _expert_bc_loss(self, observations, original_batch_size: int) -> torch.Tensor:
         expert = observations.get("expert") if hasattr(observations, "get") else None
-        if expert is None:
+        command = self.spline_command
+        if expert is None or command is None:
             return self.actor.output_mean.sum() * 0.0
         expert = expert[:original_batch_size]
-        if expert.shape[-1] < 2:
-            return self.actor.output_mean.sum() * 0.0
-        target = expert[:, :-1].detach()
-        mask = expert[:, -1].detach()
+        if expert.shape[-1] != 19:
+            raise RuntimeError(f"Expert observation width is {expert.shape[-1]}, expected 19.")
+        q = expert[:, 0:6].detach()
+        qd = expert[:, 6:12].detach()
+        target = expert[:, 12:18].detach()
+        mask = expert[:, 18].detach()
         mean = self.actor.output_mean[:original_batch_size]
-        if mean.shape[-1] != target.shape[-1]:
-            raise RuntimeError(
-                f"Expert command width {target.shape[-1]} does not match the actor mean {mean.shape[-1]}."
-            )
-        per_env = (mean - target).pow(2).mean(dim=-1)
+        if mean.shape[-1] != 6:
+            raise RuntimeError(f"Actor mean width is {mean.shape[-1]}, expected 6.")
+        dt = float(command._step_dt)
+        qd_end = qd + mean * float(command._action_scale) * dt
+        limit = getattr(command, "_expert_speed_limit", None)
+        if isinstance(limit, torch.Tensor):
+            qd_end = torch.maximum(torch.minimum(qd_end, limit), -limit)
+        q_pred = q + qd_end * dt
+        per_env = (q_pred - target).pow(2).mean(dim=-1)
         weight = mask.sum()
         if float(weight) <= 0.0:
             return per_env.sum() * 0.0

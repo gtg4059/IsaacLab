@@ -7,15 +7,17 @@
 
 A fraction of the resets that draw a new target spawn the arm at a spline
 start and set the target to that spline's end pose. Timeout and OVF keep
-the target and put the arm back at that start. The expert acceleration is
-exposed as an observation group the actor does not read.
+the target and put the arm back at that start. The expert observation is
+the current arm joint angle, the current arm joint velocity, the joint
+angle the c-spline has at the end of this control step, and a mask. The
+actor does not read that group.
 
 Until ``expert_closed_loop`` is set, the command is the sample at the
 wall-clock step. After that, each control step takes the next sample. A
 sample further ahead, at most ``expert_match_window`` later, replaces it
 when that pose is within ``expert_match_limit`` and closer. The mask stays
 on until the episode resets. Past the last command, the target remains
-that last acceleration. A rewind to the spawn pose selects sample 0 again.
+the final joint angle. A rewind to the spawn pose selects sample 0 again.
 The mask value is ``1 / path length`` so each path has the same weight in
 the behavior-cloning average.
 """
@@ -132,30 +134,36 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
         self.spline_step[active] += 1
 
     def pack_expert_obs(self) -> torch.Tensor:
-        """Expert command and a mask, ``(num_envs, 7)``. The mask is the last column."""
+        """Current ``q``, current ``qd``, target ``q``, and the mask. Shape ``(num_envs, 19)``."""
+        width = 3 * self._q0.shape[-1] + 1 if self._actions is not None else 19
+        out = torch.zeros(self.num_envs, width, device=self.device)
         if self._actions is None:
-            return torch.zeros(self.num_envs, 7, device=self.device)
-        out = torch.zeros(self.num_envs, self._actions.shape[-1] + 1, device=self.device)
+            return out
+        arm = self._arm_ids
+        out[:, 0:6] = self.robot.data.joint_pos[:, arm]
+        out[:, 6:12] = self.robot.data.joint_vel[:, arm]
         active = self.path_id >= 0
         if not bool(active.any()):
             return out
         if bool(self.cfg.expert_closed_loop):
-            command, mask = self._closed_loop_command(active)
+            target, mask = self._closed_loop_command(active)
         else:
-            command, mask = self._clock_command(active)
-        out[active, :-1] = command
-        out[active, -1] = mask
+            target, mask = self._clock_command(active)
+        out[active, 12:18] = target
+        out[active, 18] = mask
         return out
 
     def _clock_command(self, active: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Wall-clock command. The mask is 1 while the step is inside the path."""
+        """Joint angle at the end of this wall-clock step. The final angle stays after the path."""
         index = self.path_id[active]
         step = self.spline_step[active]
-        valid = step < self._lengths[index]
-        step_c = step.clamp(min=0, max=self._actions.shape[1] - 1)
-        command = self._actions[index, step_c]
-        command = torch.where(valid.unsqueeze(-1), command, torch.zeros_like(command))
-        return command, valid.to(dtype=command.dtype)
+        length = self._lengths[index]
+        pose = torch.minimum(step + 1, length)
+        target = self._q[index, pose]
+        mask = torch.ones(index.shape[0], device=self.device, dtype=target.dtype)
+        if bool(self.cfg.expert_path_balance):
+            mask = mask / length.to(dtype=target.dtype).clamp(min=1)
+        return target, mask
 
     def rewind_spline_step(self, env_ids: torch.Tensor) -> None:
         """The arm is back at the stored start. The next expert sample is 0."""
@@ -164,7 +172,7 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
         self.spline_step[env_ids] = 0
 
     def _closed_loop_command(self, active: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Next c-spline sample. A closer in-limit pose may be used instead."""
+        """Joint angle one sample after the selected c-spline pose."""
         env_ids = active.nonzero(as_tuple=False).flatten()
         path = self.path_id[env_ids]
         issued = self.spline_step[env_ids]
@@ -186,13 +194,12 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
             floor, length, window_distance, float(self.cfg.expert_match_limit)
         )
         self.spline_step[env_ids] = chosen + 1
-        last_command = (length - 1).clamp(min=0)
-        step_c = torch.minimum(chosen, last_command).clamp(min=0, max=self._actions.shape[1] - 1)
-        command = self._actions[path, step_c]
-        mask = torch.ones(env_ids.shape[0], device=self.device, dtype=command.dtype)
+        pose = torch.minimum(chosen + 1, length)
+        target = self._q[path, pose]
+        mask = torch.ones(env_ids.shape[0], device=self.device, dtype=target.dtype)
         if bool(self.cfg.expert_path_balance):
-            mask = mask / length.to(dtype=command.dtype).clamp(min=1)
-        return command, mask
+            mask = mask / length.to(dtype=target.dtype).clamp(min=1)
+        return target, mask
 
     def refresh_lambda(self) -> tuple[float, float]:
         """Median reach-time ratio over the stored window, then the expert weight."""
@@ -341,6 +348,12 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
         step_dt = float(self._env.step_dt)
         if abs(step_dt - self._step_dt) > 1.0e-5:
             raise RuntimeError(f"Expert step is {self._step_dt:.6f} s, the environment step is {step_dt:.6f} s.")
+        action = self._env.action_manager.get_term("arm_action")
+        limit = getattr(action, "_speed_limit", None)
+        if isinstance(limit, torch.Tensor):
+            self._expert_speed_limit = limit.reshape(-1).to(device=self.device, dtype=torch.float32)
+        else:
+            self._expert_speed_limit = None
         self._scale_checked = True
 
 
@@ -381,7 +394,7 @@ def spline_expert_target(env: ManagerBasedEnv, command_name: str = "ee_pose") ->
     term = env.command_manager.get_term(command_name)
     pack = getattr(term, "pack_expert_obs", None)
     if pack is None:
-        return torch.zeros(env.num_envs, 7, device=env.device)
+        return torch.zeros(env.num_envs, 19, device=env.device)
     return pack()
 
 
