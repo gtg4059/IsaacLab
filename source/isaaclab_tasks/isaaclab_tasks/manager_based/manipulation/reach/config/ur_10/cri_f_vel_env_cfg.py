@@ -7,8 +7,9 @@
 
 The parent scene is the CRI-F UR10 reach. This plant writes the sent velocity
 onto a stiffness-0, damping-1e25 drive. ``run_cri_filter`` certifies
-``q + qd_cmd * dt`` at that velocity. The short-spline expert stays off:
-its table scale is the acceleration plant's 7.5 rad/s².
+``q + qd_cmd * dt`` at that velocity. The short-spline expert uses the same
+start and goal as the torque plant. The behavior-cloning loss integrates
+the velocity command for one step.
 """
 
 from isaaclab.utils import configclass
@@ -47,10 +48,8 @@ class UR10CRIFVelReachEnvCfg(UR10CRIFReachEnvCfg):
         self.actions.arm_action.commit_pose = False
         self.actions.arm_action.joint_speed_limit = speed_limit
         self.actions.arm_action.joint_effort_limit = effort_limit
-        # Expert actions in the table are accelerations at scale 7.5.
-        self.commands.ee_pose.expert_fraction = 0.0
-        self.commands.ee_pose.expert_lambda_max = 0.0
-        self.commands.ee_pose.expert_lambda_min = 0.0
+        # BC capability test. Same path share as the torque run on safetics.
+        self.commands.ee_pose.expert_fraction = 0.95
 
 
 @configclass
@@ -64,6 +63,7 @@ class UR10CRIFVelReachEnvCfg_PLAY(UR10CRIFVelReachEnvCfg):
         self.viewer.eye = (4.5, 4.5, 4.5)
         self.observations.policy.enable_corruption = False
         self.commands.ee_pose.debug_vis = True
+        self.commands.ee_pose.expert_fraction = 0.0
         apply_cri_f_play(self)
         self.actions.arm_action.match_dll_velocity = True
         self.actions.arm_action.commit_pose = False

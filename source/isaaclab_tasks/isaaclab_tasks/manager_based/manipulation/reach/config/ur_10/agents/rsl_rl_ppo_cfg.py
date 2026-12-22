@@ -97,7 +97,6 @@ class UR10ReachCRIFVelPPORunnerCfg(UR10ReachCRIFPPORunnerCfg):
     def __post_init__(self):
         super().__post_init__()
         self.experiment_name = "reach_ur10_cri_f_vel"
-        self.algorithm = self.algorithm.replace(class_name="PPO")
         self.resume_load_run = None
         self.resume_load_checkpoint = None
 

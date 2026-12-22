@@ -7,9 +7,10 @@
 
 The expert group carries the current arm angle, the current arm velocity,
 the c-spline angle at the end of the step, and a mask. The actor mean is
-the joint acceleration command. The loss integrates that command for one
-step and compares the predicted angle with the c-spline angle. The actor
-and the critic do not read the expert group.
+the joint acceleration command, or the joint velocity command on the
+velocity plant. The loss integrates that command for one step and compares
+the predicted angle with the c-spline angle. The actor and the critic do
+not read the expert group.
 """
 
 from __future__ import annotations
@@ -203,8 +204,14 @@ class ExpertPPO(PPO):
         mean = self.actor.output_mean[:original_batch_size]
         if mean.shape[-1] != 6:
             raise RuntimeError(f"Actor mean width is {mean.shape[-1]}, expected 6.")
+        check = getattr(command, "_check_scale", None)
+        if callable(check) and getattr(command, "_actions", None) is not None:
+            check()
         dt = float(command._step_dt)
-        qd_end = qd + mean * float(command._action_scale) * dt
+        if bool(getattr(command, "_expert_velocity_command", False)):
+            qd_end = mean * float(command._command_scale)
+        else:
+            qd_end = qd + mean * float(command._action_scale) * dt
         limit = getattr(command, "_expert_speed_limit", None)
         if isinstance(limit, torch.Tensor):
             qd_end = torch.maximum(torch.minimum(qd_end, limit), -limit)

@@ -62,6 +62,8 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
         self._actions = None
         self._goals_ready = False
         self._scale_checked = False
+        self._command_scale = 0.0
+        self._expert_velocity_command = False
         fraction = float(cfg.expert_fraction)
         if fraction <= 0.0:
             return
@@ -78,6 +80,8 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
         self._lengths = torch.as_tensor(table["lengths"], device=device, dtype=torch.long)
         self._times = torch.as_tensor(table["times"], device=device, dtype=torch.float32)
         self._action_scale = float(table["action_scale"])
+        self._command_scale = self._action_scale
+        self._expert_velocity_command = False
         self._step_dt = float(table["step_dt"])
         self.num_paths = int(self._q0.shape[0])
         names = tuple(cfg.expert_joint_names)
@@ -139,6 +143,7 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
         out = torch.zeros(self.num_envs, width, device=self.device)
         if self._actions is None:
             return out
+        self._check_scale()
         arm = self._arm_ids
         out[:, 0:6] = self.robot.data.joint_pos[:, arm]
         out[:, 6:12] = self.robot.data.joint_vel[:, arm]
@@ -342,13 +347,16 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
     def _check_scale(self) -> None:
         if self._scale_checked:
             return
-        scale = float(self._env.action_manager.get_term("arm_action").cfg.scale)
-        if abs(scale - self._action_scale) > 1.0e-5:
+        action = self._env.action_manager.get_term("arm_action")
+        scale = float(action.cfg.scale)
+        self._command_scale = scale
+        # Velocity commands are rad/s. The table scale is the acceleration plant.
+        self._expert_velocity_command = type(action).__name__ == "JointVelocityCriFilterAction"
+        if not self._expert_velocity_command and abs(scale - self._action_scale) > 1.0e-5:
             raise RuntimeError(f"Expert action scale is {self._action_scale}, the action uses {scale}.")
         step_dt = float(self._env.step_dt)
         if abs(step_dt - self._step_dt) > 1.0e-5:
             raise RuntimeError(f"Expert step is {self._step_dt:.6f} s, the environment step is {step_dt:.6f} s.")
-        action = self._env.action_manager.get_term("arm_action")
         limit = getattr(action, "_speed_limit", None)
         if isinstance(limit, torch.Tensor):
             self._expert_speed_limit = limit.reshape(-1).to(device=self.device, dtype=torch.float32)
