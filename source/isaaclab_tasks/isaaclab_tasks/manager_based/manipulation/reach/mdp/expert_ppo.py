@@ -3,14 +3,13 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""PPO with a masked squared error on the joint angle one control step ahead.
+"""PPO with a masked behavior-cloning error on the spline command.
 
-The expert group carries the current arm angle, the current arm velocity,
-the c-spline angle at the end of the step, and a mask. The actor mean is
-the joint acceleration command, or the joint velocity command on the
-velocity plant. The loss integrates that command for one step and compares
-the predicted angle with the c-spline angle. The actor and the critic do
-not read the expert group.
+The expert group carries the current arm state, the path targets
+``q``, ``qd``, ``qdd``, ``tau``, a mask, and a hold flag. On the path the
+acceleration plant matches ``qdd`` and the velocity plant matches ``qd``.
+After the path the loss uses only the joint angle at reach, ``q_reach``.
+The actor and the critic do not read the expert group.
 """
 
 from __future__ import annotations
@@ -22,7 +21,7 @@ from rsl_rl.algorithms.ppo import PPO
 
 
 class ExpertPPO(PPO):
-    """PPO update plus ``lambda * MSE(predicted joint angle, spline joint angle)``."""
+    """PPO update plus the spline command loss, then the reach-angle hold."""
 
     spline_command = None
 
@@ -195,12 +194,15 @@ class ExpertPPO(PPO):
         if expert is None or command is None:
             return self.actor.output_mean.sum() * 0.0
         expert = expert[:original_batch_size]
-        if expert.shape[-1] != 19:
-            raise RuntimeError(f"Expert observation width is {expert.shape[-1]}, expected 19.")
+        if expert.shape[-1] != 38:
+            raise RuntimeError(f"Expert observation width is {expert.shape[-1]}, expected 38.")
         q = expert[:, 0:6].detach()
         qd = expert[:, 6:12].detach()
-        target = expert[:, 12:18].detach()
-        mask = expert[:, 18].detach()
+        q_target = expert[:, 12:18].detach()
+        qd_target = expert[:, 18:24].detach()
+        qdd_target = expert[:, 24:30].detach()
+        mask = expert[:, 36].detach()
+        hold = expert[:, 37].detach()
         mean = self.actor.output_mean[:original_batch_size]
         if mean.shape[-1] != 6:
             raise RuntimeError(f"Actor mean width is {mean.shape[-1]}, expected 6.")
@@ -208,15 +210,24 @@ class ExpertPPO(PPO):
         if callable(check) and getattr(command, "_actions", None) is not None:
             check()
         dt = float(command._step_dt)
-        if bool(getattr(command, "_expert_velocity_command", False)):
+        velocity = bool(getattr(command, "_expert_velocity_command", False))
+        if velocity:
             qd_end = mean * float(command._command_scale)
+            qdd_cmd = (qd_end - qd) / dt
         else:
-            qd_end = qd + mean * float(command._action_scale) * dt
+            qdd_cmd = mean * float(command._action_scale)
+            qd_end = qd + qdd_cmd * dt
         limit = getattr(command, "_expert_speed_limit", None)
         if isinstance(limit, torch.Tensor):
             qd_end = torch.maximum(torch.minimum(qd_end, limit), -limit)
+            qdd_cmd = (qd_end - qd) / dt
         q_pred = q + qd_end * dt
-        per_env = (q_pred - target).pow(2).mean(dim=-1)
+        hold_err = (q_pred - q_target).pow(2).mean(dim=-1)
+        if velocity:
+            path_err = (qd_end - qd_target).pow(2).mean(dim=-1)
+        else:
+            path_err = (qdd_cmd - qdd_target).pow(2).mean(dim=-1)
+        per_env = torch.where(hold > 0.5, hold_err, path_err)
         weight = mask.sum()
         if float(weight) <= 0.0:
             return per_env.sum() * 0.0

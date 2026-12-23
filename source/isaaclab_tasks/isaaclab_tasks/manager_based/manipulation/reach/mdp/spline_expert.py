@@ -16,10 +16,14 @@ Until ``expert_closed_loop`` is set, the command is the sample at the
 wall-clock step. After that, each control step takes the next sample. A
 sample further ahead, at most ``expert_match_window`` later, replaces it
 when that pose is within ``expert_match_limit`` and closer. The mask stays
-on until the episode resets. Past the last command, the target remains
-the final joint angle. A rewind to the spawn pose selects sample 0 again.
+on until the episode resets. Past the last command, the target is only
+``q_reach``, the joint angle at the end of the path, with ``qd = 0``.
+A rewind to the spawn pose selects sample 0 again.
 The mask value is ``1 / path length`` so each path has the same weight in
 the behavior-cloning average.
+
+The expert vector is current ``q``, current ``qd``, target ``q``, target
+``qd``, target ``qdd``, target ``tau``, the mask, and a hold flag.
 """
 
 from __future__ import annotations
@@ -47,6 +51,9 @@ _ARM_JOINTS = (
     "wrist_2_joint",
     "wrist_3_joint",
 )
+EXPERT_OBS_WIDTH = 38
+EXPERT_MASK_INDEX = 36
+EXPERT_HOLD_INDEX = 37
 
 
 class SplineExpertPoseCommand(UniformPoseTrigCommand):
@@ -72,10 +79,19 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
         self._q0 = torch.as_tensor(table["q0"], device=device, dtype=torch.float32)
         self._qd0 = torch.as_tensor(table["qd0"], device=device, dtype=torch.float32)
         self._q_final = torch.as_tensor(table["q_final"], device=device, dtype=torch.float32)
-        if "q" not in table.files or "qd" not in table.files:
-            raise RuntimeError("Expert table is missing q and qd. Rebuild ur10_short_spline_expert.npz.")
+        missing = [name for name in ("q", "qd", "qdd", "tau", "q_reach", "tau_reach") if name not in table.files]
+        if missing:
+            raise RuntimeError(
+                "Expert table is missing "
+                + ", ".join(missing)
+                + ". Rebuild ur10_short_spline_expert.npz and fill tau."
+            )
         self._q = torch.as_tensor(table["q"], device=device, dtype=torch.float32)
         self._qd = torch.as_tensor(table["qd"], device=device, dtype=torch.float32)
+        self._qdd = torch.as_tensor(table["qdd"], device=device, dtype=torch.float32)
+        self._tau = torch.as_tensor(table["tau"], device=device, dtype=torch.float32)
+        self._q_reach = torch.as_tensor(table["q_reach"], device=device, dtype=torch.float32)
+        self._tau_reach = torch.as_tensor(table["tau_reach"], device=device, dtype=torch.float32)
         self._actions = torch.as_tensor(table["actions"], device=device, dtype=torch.float32)
         self._lengths = torch.as_tensor(table["lengths"], device=device, dtype=torch.long)
         self._times = torch.as_tensor(table["times"], device=device, dtype=torch.float32)
@@ -138,9 +154,8 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
         self.spline_step[active] += 1
 
     def pack_expert_obs(self) -> torch.Tensor:
-        """Current ``q``, current ``qd``, target ``q``, and the mask. Shape ``(num_envs, 19)``."""
-        width = 3 * self._q0.shape[-1] + 1 if self._actions is not None else 19
-        out = torch.zeros(self.num_envs, width, device=self.device)
+        """Current state, path targets, mask, and hold flag. Shape ``(num_envs, 38)``."""
+        out = torch.zeros(self.num_envs, EXPERT_OBS_WIDTH, device=self.device)
         if self._actions is None:
             return out
         self._check_scale()
@@ -151,24 +166,49 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
         if not bool(active.any()):
             return out
         if bool(self.cfg.expert_closed_loop):
-            target, mask = self._closed_loop_command(active)
+            packed = self._closed_loop_command(active)
         else:
-            target, mask = self._clock_command(active)
-        out[active, 12:18] = target
-        out[active, 18] = mask
+            packed = self._clock_command(active)
+        out[active, 12:18] = packed[0]
+        out[active, 18:24] = packed[1]
+        out[active, 24:30] = packed[2]
+        out[active, 30:36] = packed[3]
+        out[active, EXPERT_MASK_INDEX] = packed[4]
+        out[active, EXPERT_HOLD_INDEX] = packed[5]
         return out
 
-    def _clock_command(self, active: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Joint angle at the end of this wall-clock step. The final angle stays after the path."""
+    def _clock_command(
+        self, active: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Targets at the end of this wall-clock step. After the path, only ``q_reach``."""
         index = self.path_id[active]
         step = self.spline_step[active]
         length = self._lengths[index]
         pose = torch.minimum(step + 1, length)
-        target = self._q[index, pose]
-        mask = torch.ones(index.shape[0], device=self.device, dtype=target.dtype)
+        hold = step >= length
+        return self._targets_at(index, pose, hold, length)
+
+    def _targets_at(
+        self,
+        path: torch.Tensor,
+        pose: torch.Tensor,
+        hold: torch.Tensor,
+        length: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Path sample targets, or the reach hold."""
+        cmd = torch.clamp(pose - 1, min=0)
+        q_target = self._q[path, pose]
+        qd_target = self._qd[path, pose]
+        qdd_target = self._qdd[path, cmd]
+        tau_target = self._tau[path, cmd]
+        q_target = torch.where(hold.unsqueeze(-1), self._q_reach[path], q_target)
+        qd_target = torch.where(hold.unsqueeze(-1), torch.zeros_like(qd_target), qd_target)
+        qdd_target = torch.where(hold.unsqueeze(-1), torch.zeros_like(qdd_target), qdd_target)
+        tau_target = torch.where(hold.unsqueeze(-1), self._tau_reach[path], tau_target)
+        mask = torch.ones(path.shape[0], device=self.device, dtype=q_target.dtype)
         if bool(self.cfg.expert_path_balance):
-            mask = mask / length.to(dtype=target.dtype).clamp(min=1)
-        return target, mask
+            mask = mask / length.to(dtype=q_target.dtype).clamp(min=1)
+        return q_target, qd_target, qdd_target, tau_target, mask, hold.to(dtype=q_target.dtype)
 
     def rewind_spline_step(self, env_ids: torch.Tensor) -> None:
         """The arm is back at the stored start. The next expert sample is 0."""
@@ -176,8 +216,10 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
             return
         self.spline_step[env_ids] = 0
 
-    def _closed_loop_command(self, active: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Joint angle one sample after the selected c-spline pose."""
+    def _closed_loop_command(
+        self, active: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Targets one sample after the selected c-spline pose. After the path, only ``q_reach``."""
         env_ids = active.nonzero(as_tuple=False).flatten()
         path = self.path_id[env_ids]
         issued = self.spline_step[env_ids]
@@ -198,13 +240,10 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
         chosen = select_time_aligned_sample(
             floor, length, window_distance, float(self.cfg.expert_match_limit)
         )
-        self.spline_step[env_ids] = chosen + 1
+        hold = chosen >= length
+        self.spline_step[env_ids] = torch.where(hold, length, chosen + 1)
         pose = torch.minimum(chosen + 1, length)
-        target = self._q[path, pose]
-        mask = torch.ones(env_ids.shape[0], device=self.device, dtype=target.dtype)
-        if bool(self.cfg.expert_path_balance):
-            mask = mask / length.to(dtype=target.dtype).clamp(min=1)
-        return target, mask
+        return self._targets_at(path, pose, hold, length)
 
     def refresh_lambda(self) -> tuple[float, float]:
         """Median reach-time ratio over the stored window, then the expert weight."""
@@ -398,11 +437,11 @@ def select_time_aligned_sample(
 
 
 def spline_expert_target(env: ManagerBasedEnv, command_name: str = "ee_pose") -> torch.Tensor:
-    """Expert acceleration and mask. Zeros when this command has no spline table."""
+    """Expert state, path targets, mask, and hold flag. Zeros when this command has no spline table."""
     term = env.command_manager.get_term(command_name)
     pack = getattr(term, "pack_expert_obs", None)
     if pack is None:
-        return torch.zeros(env.num_envs, 19, device=env.device)
+        return torch.zeros(env.num_envs, EXPERT_OBS_WIDTH, device=env.device)
     return pack()
 
 

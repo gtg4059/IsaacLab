@@ -200,7 +200,7 @@ class CRIFObservationsCfg:
 
     @configclass
     class ExpertCfg(ObsGroup):
-        """Current joint angle, joint velocity, spline joint angle, and mask. The actor does not read this group."""
+        """Current state, spline q/qd/qdd/tau, mask, and hold flag. The actor does not read this group."""
 
         target = ObsTerm(func=mdp.spline_expert_target, params={"command_name": "ee_pose"})
 
@@ -384,10 +384,12 @@ class CRIFCurriculumCfg:
     the pose-tracking penalties go to 0. ``action_rate`` goes to 0, and a 10%
     step pays −1. ``ovf_rewind_bonus`` is −0.02, then −20, then 0.
     ``is_alive`` is 0, then −2, then −4. The expert loss weight is 0 until
-    the filter turns on, then ``lambda_on``. From that step the expert target
-    is the c-spline joint angle at the end of the control step, the mask
-    stays on until the episode resets, and each path has the same weight.
-    At iteration 24000 the floor becomes 0 and the cap stays.
+    the filter turns on, then ``lambda_on``. From that step the expert
+    command follows the c-spline sample, the mask stays on until the episode
+    resets, and each path has the same weight. On the path the acceleration
+    plant matches ``qdd`` and the velocity plant matches ``qd``. After the
+    path the loss holds ``q_reach``. At iteration 24000 the floor becomes 0
+    and the cap stays.
     """
 
     # −0.02 until iteration 4000, −20 until the filter turns on, then 0.

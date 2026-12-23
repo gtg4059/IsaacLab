@@ -8,8 +8,8 @@
 The parent scene is the CRI-F UR10 reach. This plant writes the sent velocity
 onto a stiffness-0, damping-1e25 drive. ``run_cri_filter`` certifies
 ``q + qd_cmd * dt`` at that velocity. The short-spline expert uses the same
-start and goal as the torque plant. The behavior-cloning loss integrates
-the velocity command for one step.
+start and goal as the torque plant. On the path the behavior-cloning loss
+matches the table joint velocity. After the path the loss holds ``q_reach``.
 """
 
 from isaaclab.utils import configclass
@@ -49,6 +49,8 @@ class UR10CRIFVelReachEnvCfg(UR10CRIFReachEnvCfg):
         self.actions.arm_action.joint_speed_limit = speed_limit
         self.actions.arm_action.joint_effort_limit = effort_limit
         # BC capability test. Same path share as the torque run on safetics.
+        # On the path the velocity command matches table qd. After the path
+        # the loss holds q_reach only.
         self.commands.ee_pose.expert_fraction = 0.95
 
 
