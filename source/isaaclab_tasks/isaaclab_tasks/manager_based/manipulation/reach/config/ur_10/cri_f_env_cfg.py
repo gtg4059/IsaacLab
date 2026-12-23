@@ -220,7 +220,7 @@ class UR10CRIFReachEnvCfg(CRIFReachEnvCfg):
             params={"asset_cfg": SceneEntityCfg("robot"), "limit_rad": position_stop},
         )
         # Temporary: 0.95 so the fast-path learning speed can be measured.
-        self.commands.ee_pose = _with_spline_expert(self.commands.ee_pose, 0.6)
+        self.commands.ee_pose = _with_spline_expert(self.commands.ee_pose, 0.2)
         # Weight 0 until expert_bc_enable. That term writes a flat 0.5, and
         # expert_bc_release later sets the floor to 0 while the cap stays 0.5.
         # On the path the loss matches table qd, qdd, and tau. After the
