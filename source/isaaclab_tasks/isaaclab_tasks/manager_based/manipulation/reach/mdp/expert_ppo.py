@@ -7,9 +7,10 @@
 
 The expert group carries the current arm state, the path targets
 ``q``, ``qd``, ``qdd``, ``tau``, a mask, a hold flag, and the
-inverse-dynamics mass and bias. On the path the loss matches ``qdd`` and
-``tau``. After the path the loss uses only the joint angle at reach,
-``q_reach``. The actor and the critic do not read the expert group.
+inverse-dynamics mass and bias. On the path the loss matches ``qd``,
+``qdd``, and ``tau``. After the path the loss uses only the joint angle
+at reach, ``q_reach``. The actor and the critic do not read the expert
+group.
 """
 
 from __future__ import annotations
@@ -199,6 +200,7 @@ class ExpertPPO(PPO):
         q = expert[:, 0:6].detach()
         qd = expert[:, 6:12].detach()
         q_target = expert[:, 12:18].detach()
+        qd_target = expert[:, 18:24].detach()
         qdd_target = expert[:, 24:30].detach()
         tau_target = expert[:, 30:36].detach()
         mask = expert[:, 36].detach()
@@ -226,7 +228,11 @@ class ExpertPPO(PPO):
         q_pred = q + qd_end * dt
         tau_cmd = torch.bmm(mass, qdd_cmd.unsqueeze(-1)).squeeze(-1) + bias
         hold_err = (q_pred - q_target).pow(2).mean(dim=-1)
-        path_err = (qdd_cmd - qdd_target).pow(2).mean(dim=-1) + (tau_cmd - tau_target).pow(2).mean(dim=-1)
+        path_err = (
+            (qd_end - qd_target).pow(2).mean(dim=-1)
+            + (qdd_cmd - qdd_target).pow(2).mean(dim=-1)
+            + (tau_cmd - tau_target).pow(2).mean(dim=-1)
+        )
         per_env = torch.where(hold > 0.5, hold_err, path_err)
         weight = mask.sum()
         if float(weight) <= 0.0:

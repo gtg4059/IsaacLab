@@ -387,8 +387,8 @@ class CRIFCurriculumCfg:
     the filter turns on, then ``lambda_on``. From that step the expert
     command follows the c-spline sample, the mask stays on until the episode
     resets, and each path has the same weight. On the path the loss matches
-    ``qdd`` and ``tau``. After the path the loss holds ``q_reach``. At
-    iteration 24000 the floor becomes 0 and the cap stays.
+    ``qd``, ``qdd``, and ``tau``. After the path the loss holds ``q_reach``.
+    At iteration 24000 the floor becomes 0 and the cap stays.
     """
 
     # −0.02 until iteration 4000, −20 until the filter turns on, then 0.
