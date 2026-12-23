@@ -7,10 +7,9 @@
 
 A fraction of the resets that draw a new target spawn the arm at a spline
 start and set the target to that spline's end pose. Timeout and OVF keep
-the target and put the arm back at that start. The expert observation is
-the current arm joint angle, the current arm joint velocity, the joint
-angle the c-spline has at the end of this control step, and a mask. The
-actor does not read that group.
+the target and put the arm back at that start. The expert observation
+carries the current state, the path targets, the inverse-dynamics mass
+and bias, a mask, and a hold flag. The actor does not read that group.
 
 Until ``expert_closed_loop`` is set, the command is the sample at the
 wall-clock step. After that, each control step takes the next sample. A
@@ -23,7 +22,8 @@ The mask value is ``1 / path length`` so each path has the same weight in
 the behavior-cloning average.
 
 The expert vector is current ``q``, current ``qd``, target ``q``, target
-``qd``, target ``qdd``, target ``tau``, the mask, and a hold flag.
+``qd``, target ``qdd``, target ``tau``, the mask, a hold flag, the
+joint-block mass matrix, and the Coriolis-plus-gravity bias.
 """
 
 from __future__ import annotations
@@ -51,9 +51,11 @@ _ARM_JOINTS = (
     "wrist_2_joint",
     "wrist_3_joint",
 )
-EXPERT_OBS_WIDTH = 38
+EXPERT_OBS_WIDTH = 80
 EXPERT_MASK_INDEX = 36
 EXPERT_HOLD_INDEX = 37
+EXPERT_MASS_INDEX = 38
+EXPERT_BIAS_INDEX = 74
 
 
 class SplineExpertPoseCommand(UniformPoseTrigCommand):
@@ -154,7 +156,7 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
         self.spline_step[active] += 1
 
     def pack_expert_obs(self) -> torch.Tensor:
-        """Current state, path targets, mask, and hold flag. Shape ``(num_envs, 38)``."""
+        """Current state, path targets, inverse dynamics, mask, and hold. Shape ``(num_envs, 80)``."""
         out = torch.zeros(self.num_envs, EXPERT_OBS_WIDTH, device=self.device)
         if self._actions is None:
             return out
@@ -175,7 +177,18 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
         out[active, 30:36] = packed[3]
         out[active, EXPERT_MASK_INDEX] = packed[4]
         out[active, EXPERT_HOLD_INDEX] = packed[5]
+        mass, bias = self._arm_mass_bias()
+        out[active, EXPERT_MASS_INDEX:EXPERT_BIAS_INDEX] = mass[active].reshape(int(active.sum()), 36)
+        out[active, EXPERT_BIAS_INDEX:EXPERT_OBS_WIDTH] = bias[active]
         return out
+
+    def _arm_mass_bias(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """Arm mass matrix and Coriolis-plus-gravity bias at the current joint state."""
+        like = self.robot.data.joint_pos
+        n = int(self.robot.num_joints)
+        mass, bias = self.robot.data._cbf_mass_bias(n, like)
+        arm = self._arm_ids
+        return mass[:, arm][:, :, arm], bias[:, arm]
 
     def _clock_command(
         self, active: torch.Tensor
@@ -437,7 +450,7 @@ def select_time_aligned_sample(
 
 
 def spline_expert_target(env: ManagerBasedEnv, command_name: str = "ee_pose") -> torch.Tensor:
-    """Expert state, path targets, mask, and hold flag. Zeros when this command has no spline table."""
+    """Expert state, path targets, inverse dynamics, mask, and hold. Zeros when this command has no spline table."""
     term = env.command_manager.get_term(command_name)
     pack = getattr(term, "pack_expert_obs", None)
     if pack is None:

@@ -223,9 +223,8 @@ class UR10CRIFReachEnvCfg(CRIFReachEnvCfg):
         self.commands.ee_pose = _with_spline_expert(self.commands.ee_pose, 0.95)
         # Weight 0 until expert_bc_enable. That term writes a flat 0.5, and
         # expert_bc_release later sets the floor to 0 while the cap stays 0.5.
-        # On the path the acceleration command matches table qdd. After the
-        # path the loss holds q_reach only. tau stays in the table for the
-        # inverse-dynamics plant.
+        # On the path the loss matches table qdd and tau. After the path
+        # the loss holds q_reach only.
         self.commands.ee_pose.expert_lambda_max = 0.0
         self.commands.ee_pose.expert_lambda_min = 0.0
 

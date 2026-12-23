@@ -6,10 +6,10 @@
 """PPO with a masked behavior-cloning error on the spline command.
 
 The expert group carries the current arm state, the path targets
-``q``, ``qd``, ``qdd``, ``tau``, a mask, and a hold flag. On the path the
-acceleration plant matches ``qdd`` and the velocity plant matches ``qd``.
-After the path the loss uses only the joint angle at reach, ``q_reach``.
-The actor and the critic do not read the expert group.
+``q``, ``qd``, ``qdd``, ``tau``, a mask, a hold flag, and the
+inverse-dynamics mass and bias. On the path the loss matches ``qdd`` and
+``tau``. After the path the loss uses only the joint angle at reach,
+``q_reach``. The actor and the critic do not read the expert group.
 """
 
 from __future__ import annotations
@@ -194,15 +194,17 @@ class ExpertPPO(PPO):
         if expert is None or command is None:
             return self.actor.output_mean.sum() * 0.0
         expert = expert[:original_batch_size]
-        if expert.shape[-1] != 38:
-            raise RuntimeError(f"Expert observation width is {expert.shape[-1]}, expected 38.")
+        if expert.shape[-1] != 80:
+            raise RuntimeError(f"Expert observation width is {expert.shape[-1]}, expected 80.")
         q = expert[:, 0:6].detach()
         qd = expert[:, 6:12].detach()
         q_target = expert[:, 12:18].detach()
-        qd_target = expert[:, 18:24].detach()
         qdd_target = expert[:, 24:30].detach()
+        tau_target = expert[:, 30:36].detach()
         mask = expert[:, 36].detach()
         hold = expert[:, 37].detach()
+        mass = expert[:, 38:74].detach().reshape(-1, 6, 6)
+        bias = expert[:, 74:80].detach()
         mean = self.actor.output_mean[:original_batch_size]
         if mean.shape[-1] != 6:
             raise RuntimeError(f"Actor mean width is {mean.shape[-1]}, expected 6.")
@@ -222,11 +224,9 @@ class ExpertPPO(PPO):
             qd_end = torch.maximum(torch.minimum(qd_end, limit), -limit)
             qdd_cmd = (qd_end - qd) / dt
         q_pred = q + qd_end * dt
+        tau_cmd = torch.bmm(mass, qdd_cmd.unsqueeze(-1)).squeeze(-1) + bias
         hold_err = (q_pred - q_target).pow(2).mean(dim=-1)
-        if velocity:
-            path_err = (qd_end - qd_target).pow(2).mean(dim=-1)
-        else:
-            path_err = (qdd_cmd - qdd_target).pow(2).mean(dim=-1)
+        path_err = (qdd_cmd - qdd_target).pow(2).mean(dim=-1) + (tau_cmd - tau_target).pow(2).mean(dim=-1)
         per_env = torch.where(hold > 0.5, hold_err, path_err)
         weight = mask.sum()
         if float(weight) <= 0.0:

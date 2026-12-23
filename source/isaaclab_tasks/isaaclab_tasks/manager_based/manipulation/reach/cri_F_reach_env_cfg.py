@@ -200,7 +200,7 @@ class CRIFObservationsCfg:
 
     @configclass
     class ExpertCfg(ObsGroup):
-        """Current state, spline q/qd/qdd/tau, mask, and hold flag. The actor does not read this group."""
+        """Current state, spline targets, inverse dynamics, mask, and hold. The actor does not read this group."""
 
         target = ObsTerm(func=mdp.spline_expert_target, params={"command_name": "ee_pose"})
 
@@ -386,10 +386,9 @@ class CRIFCurriculumCfg:
     ``is_alive`` is 0, then −2, then −4. The expert loss weight is 0 until
     the filter turns on, then ``lambda_on``. From that step the expert
     command follows the c-spline sample, the mask stays on until the episode
-    resets, and each path has the same weight. On the path the acceleration
-    plant matches ``qdd`` and the velocity plant matches ``qd``. After the
-    path the loss holds ``q_reach``. At iteration 24000 the floor becomes 0
-    and the cap stays.
+    resets, and each path has the same weight. On the path the loss matches
+    ``qdd`` and ``tau``. After the path the loss holds ``q_reach``. At
+    iteration 24000 the floor becomes 0 and the cap stays.
     """
 
     # −0.02 until iteration 4000, −20 until the filter turns on, then 0.
