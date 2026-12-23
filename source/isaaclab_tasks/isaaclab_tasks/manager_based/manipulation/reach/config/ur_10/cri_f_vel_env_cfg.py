@@ -52,7 +52,7 @@ class UR10CRIFVelReachEnvCfg(UR10CRIFReachEnvCfg):
         # BC capability test. Same path share as the torque run on safetics.
         # On the path the loss matches table qd, qdd, and tau. After the
         # path the loss holds q_reach only.
-        self.commands.ee_pose.expert_fraction = 0.95
+        self.commands.ee_pose.expert_fraction = 0.6
 
 
 @configclass
