@@ -402,8 +402,8 @@ class CRIFCurriculumCfg:
                 "first_step": _ONE_SHOT_UNTIL,
                 "second_step": _FILTER_ON_STEP,
                 "initial_weight": -0.02,
-                "mid_weight": -20.0,
-                "final_weight": -20.0,
+                "mid_weight": -1.0,
+                "final_weight": -1.0,
             },
         },
     )
@@ -492,7 +492,7 @@ class CRIFCurriculumCfg:
         params={
             "switch_step": _EXPERT_BC_ON_STEP,
             "command_name": "ee_pose",
-            "lambda_on": 0.2,
+            "lambda_on": 0.6,
         },
     )
     # # At this step the expert floor becomes 0. The 0.5 cap stays.
