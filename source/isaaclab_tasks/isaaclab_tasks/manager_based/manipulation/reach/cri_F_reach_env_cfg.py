@@ -390,9 +390,12 @@ class CRIFCurriculumCfg:
     From that step ``expert_fraction`` is ``fraction_on`` and the loss
     weight is ``lambda_on``. The expert command follows the c-spline
     sample, the mask stays on until the episode resets, and each path has
-    the same weight. On an acceleration command the path loss matches
-    ``tau`` and ``q``. On a velocity command the path loss matches
-    ``qd`` and ``q``. After the path the loss holds ``q_reach``.
+    the same weight. The angle target is the selected sample, one step
+    behind the next sample. On an acceleration command the path loss
+    matches ``tau``, ``qd``, ``qdd``, and ``q``. On a velocity command
+    the path loss matches ``qd`` and ``q``, plus catch-up ``qdd`` when
+    the arm is late. Faster rates and an angle ahead of the target have
+    loss 0. After the path the loss holds ``q_reach``.
     """
 
     # −0.02 until iteration 4000, then −1.

@@ -14,9 +14,14 @@ and bias, a mask, and a hold flag. The actor does not read that group.
 Until ``expert_closed_loop`` is set, the command is the sample at the
 wall-clock step. After that, each control step takes the next sample. A
 sample further ahead, at most ``expert_match_window`` later, replaces it
-when that pose is within ``expert_match_limit`` and closer. The mask stays
-on until the episode resets. Past the last command, the target is only
-``q_reach``, the joint angle at the end of the path, with ``qd = 0``.
+when that pose is within ``expert_match_limit`` and closer. The angle
+target is the selected sample, one step behind the previous next-sample
+target. Table ``qd``, ``qdd``, and ``tau`` keep the next-sample index.
+When the arm is behind the schedule or off the schedule pose, those three
+targets become the catch-up velocity, acceleration, and torque toward the
+angle target. The mask stays on until the episode resets. Past the last
+command, the target is ``q_reach``, the joint angle at the end of the
+path. ``qd = 0`` only after the arm is at ``q_reach``.
 A rollback to the spawn pose selects sample 0 again.
 The mask value is ``1 / path length`` so each path has the same weight in
 the behavior-cloning average.
@@ -173,13 +178,14 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
             packed = self._closed_loop_command(active)
         else:
             packed = self._clock_command(active)
+        mass, bias = self._arm_mass_bias()
+        packed = self._catchup_if_late(active, packed, mass, bias)
         out[active, 12:18] = packed[0]
         out[active, 18:24] = packed[1]
         out[active, 24:30] = packed[2]
         out[active, 30:36] = packed[3]
         out[active, EXPERT_MASK_INDEX] = packed[4]
         out[active, EXPERT_HOLD_INDEX] = packed[5]
-        mass, bias = self._arm_mass_bias()
         out[active, EXPERT_MASS_INDEX:EXPERT_BIAS_INDEX] = mass[active].reshape(int(active.sum()), 36)
         out[active, EXPERT_BIAS_INDEX:EXPERT_OBS_WIDTH] = bias[active]
         return out
@@ -201,7 +207,9 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
         length = self._lengths[index]
         pose = torch.minimum(step + 1, length)
         hold = step >= length
-        return self._targets_at(index, pose, hold, length)
+        angle = torch.minimum(step.clamp(min=0), length)
+        q_now = self.robot.data.joint_pos[active][:, self._arm_ids]
+        return self._targets_at(index, pose, hold, length, angle, q_now)
 
     def _targets_at(
         self,
@@ -209,10 +217,22 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
         pose: torch.Tensor,
         hold: torch.Tensor,
         length: torch.Tensor,
+        angle: torch.Tensor,
+        q_now: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Path sample targets, or the reach hold."""
+        """Path sample targets, or the reach hold.
+
+        ``pose`` is the next sample. Table ``qd`` uses that sample. ``angle``
+        is the selected sample, one step behind ``pose``. The angle target
+        uses ``angle``, unless the arm is already at that pose. Then the
+        angle target is the next sample so the first step can leave the start.
+        ``qdd`` and ``tau`` stay on the command that leaves ``angle``.
+        """
         cmd = torch.clamp(pose - 1, min=0)
-        q_target = self._q[path, pose]
+        q_angle = self._q[path, angle]
+        q_next = self._q[path, pose]
+        at_angle = torch.linalg.norm(q_now - q_angle, dim=-1) <= self._sample_gap(path, angle)
+        q_target = torch.where(at_angle.unsqueeze(-1), q_next, q_angle)
         qd_target = self._qd[path, pose]
         qdd_target = self._qdd[path, cmd]
         tau_target = self._tau[path, cmd]
@@ -225,6 +245,75 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
             mask = mask / length.to(dtype=q_target.dtype).clamp(min=1)
         return q_target, qd_target, qdd_target, tau_target, mask, hold.to(dtype=q_target.dtype)
 
+    def _sample_gap(self, path: torch.Tensor, sample: torch.Tensor) -> torch.Tensor:
+        """Joint L2 between this pose sample and the neighbor toward the start."""
+        prev = torch.clamp(sample - 1, min=0)
+        nxt = torch.minimum(sample + 1, self._lengths[path])
+        other = torch.where(sample > 0, prev, nxt)
+        return torch.linalg.norm(self._q[path, sample] - self._q[path, other], dim=-1).clamp(min=1.0e-4)
+
+    def _nearest_pose(
+        self, path: torch.Tensor, q_now: torch.Tensor, length: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Nearest pose-sample index and its joint L2 on each path."""
+        sample = torch.arange(self._q.shape[1], device=self.device)
+        valid = sample.unsqueeze(0) <= length.unsqueeze(1)
+        dist = torch.linalg.norm(self._q[path] - q_now.unsqueeze(1), dim=-1)
+        dist = torch.where(valid, dist, torch.full_like(dist, 1.0e9))
+        nearest = dist.argmin(dim=1)
+        nearest_dist = dist.gather(1, nearest.unsqueeze(1)).squeeze(1)
+        return nearest, nearest_dist
+
+    def _speed_limit_row(self, like: torch.Tensor) -> torch.Tensor:
+        """Per-joint speed cap for catch-up. Falls back to the command scale."""
+        limit = getattr(self, "_expert_speed_limit", None)
+        if isinstance(limit, torch.Tensor) and int(limit.numel()) == like.shape[-1]:
+            return limit.to(device=like.device, dtype=like.dtype).reshape(1, -1)
+        scale = float(self._command_scale) if float(self._command_scale) > 0.0 else 2.0
+        return torch.full_like(like, scale)
+
+    def _catchup_if_late(
+        self,
+        active: torch.Tensor,
+        packed: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+        mass: torch.Tensor,
+        bias: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Replace table rates with catch-up rates when the arm is late or still off ``q_reach``."""
+        q_target, qd_target, qdd_target, tau_target, mask, hold = packed
+        env_ids = active.nonzero(as_tuple=False).flatten()
+        path = self.path_id[env_ids]
+        length = self._lengths[path]
+        q_now = self.robot.data.joint_pos[env_ids][:, self._arm_ids]
+        qd_now = self.robot.data.joint_vel[env_ids][:, self._arm_ids]
+        hold_on = hold > 0.5
+        if bool(self.cfg.expert_closed_loop):
+            # Closed-loop packing already wrote chosen+1 into spline_step.
+            floor = torch.where(hold_on, length, (self.spline_step[env_ids] - 1).clamp(min=0))
+            floor = torch.minimum(floor, length)
+        else:
+            floor = torch.minimum(self.spline_step[env_ids].clamp(min=0), length)
+        nearest, _ = self._nearest_pose(path, q_now, length)
+        sched = self._q[path, floor]
+        late = (nearest < floor) | (
+            torch.linalg.norm(q_now - sched, dim=-1) > self._sample_gap(path, floor)
+        )
+        reach_gap = torch.linalg.norm(q_now - self._q_reach[path], dim=-1)
+        hold_late = hold_on & (reach_gap > 0.05)
+        use_catch = late | hold_late
+        step_dt = float(self._step_dt)
+        limit = self._speed_limit_row(q_now)
+        qd_catch = ((q_target - q_now) / step_dt).clamp(-limit, limit)
+        qdd_catch = (qd_catch - qd_now) / step_dt
+        qdd_lim = float(self._action_scale)
+        qdd_catch = qdd_catch.clamp(-qdd_lim, qdd_lim)
+        tau_catch = torch.bmm(mass[env_ids], qdd_catch.unsqueeze(-1)).squeeze(-1) + bias[env_ids]
+        qd_target = torch.where(use_catch.unsqueeze(-1), qd_catch, qd_target)
+        qdd_target = torch.where(use_catch.unsqueeze(-1), qdd_catch, qdd_target)
+        tau_target = torch.where(use_catch.unsqueeze(-1), tau_catch, tau_target)
+        hold = torch.where(hold_late, torch.zeros_like(hold), hold)
+        return q_target, qd_target, qdd_target, tau_target, mask, hold
+
     def rewind_spline_step(self, env_ids: torch.Tensor) -> None:
         """The arm is back at the stored start. The next expert sample is 0."""
         if self._actions is None or env_ids.numel() == 0:
@@ -234,7 +323,7 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
     def _closed_loop_command(
         self, active: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Targets one sample after the selected c-spline pose. After the path, only ``q_reach``."""
+        """Angle target at the selected sample. Table rates stay on the next sample."""
         env_ids = active.nonzero(as_tuple=False).flatten()
         path = self.path_id[env_ids]
         issued = self.spline_step[env_ids]
@@ -258,7 +347,7 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
         hold = chosen >= length
         self.spline_step[env_ids] = torch.where(hold, length, chosen + 1)
         pose = torch.minimum(chosen + 1, length)
-        return self._targets_at(path, pose, hold, length)
+        return self._targets_at(path, pose, hold, length, chosen, q_now)
 
     def refresh_lambda(self) -> tuple[float, float]:
         """Median reach-time ratio over the stored window, then the expert weight."""

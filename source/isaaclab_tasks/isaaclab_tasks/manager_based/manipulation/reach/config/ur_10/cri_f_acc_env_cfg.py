@@ -31,8 +31,10 @@ class UR10CRIFAccReachEnvCfg(UR10CRIFReachEnvCfg):
         self.actions.arm_action.match_dll_velocity = False
         self.actions.arm_action.commit_pose = False
         # Live share stays 0 until _FILTER_ON_STEP. The table still loads
-        # because expert_bc_enable carries fraction_on. On the path the loss
-        # matches table tau and table q. After the path the loss holds q_reach only.
+        # because expert_bc_enable carries fraction_on. On the path the angle
+        # target is the selected sample. Late arms use catch-up tau, qd, and qdd.
+        # Faster rates and an angle ahead of the target have loss 0.
+        # After the path the loss holds q_reach, with catch-up until then.
         self.commands.ee_pose.expert_fraction = 0.0
 
 
