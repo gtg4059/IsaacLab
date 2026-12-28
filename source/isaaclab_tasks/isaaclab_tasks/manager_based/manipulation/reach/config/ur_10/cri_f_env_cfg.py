@@ -223,8 +223,8 @@ class UR10CRIFReachEnvCfg(CRIFReachEnvCfg):
         # because expert_bc_enable carries fraction_on.
         self.commands.ee_pose = _with_spline_expert(self.commands.ee_pose, 0.0)
         # Weight 0 until expert_bc_enable. That term writes a flat lambda_on.
-        # On the path the loss matches table tau. After the path the
-        # loss holds q_reach only.
+        # On the path the loss matches table tau and table q. After the path
+        # the loss holds q_reach only.
         self.commands.ee_pose.expert_lambda_max = 0.0
         self.commands.ee_pose.expert_lambda_min = 0.0
 
