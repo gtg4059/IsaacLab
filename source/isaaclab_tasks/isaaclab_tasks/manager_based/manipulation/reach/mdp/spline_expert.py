@@ -74,7 +74,7 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
         self._command_scale = 0.0
         self._expert_velocity_command = False
         fraction = float(cfg.expert_fraction)
-        if fraction <= 0.0:
+        if fraction <= 0.0 and self._curriculum_fraction_on() <= 0.0:
             return
         table = load_table()
         device = self.device
@@ -115,7 +115,9 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
         self._ratio_i = 0
         self.metrics["expert_lambda"] = torch.full((self.num_envs,), self.lambda_value, device=device)
         self.metrics["expert_ratio"] = torch.full((self.num_envs,), self.ratio_value, device=device)
-        print(f"[INFO] Spline expert: {self.num_paths} paths, fraction {fraction:.2f}.")
+        print(
+            f"[INFO] Spline expert: {self.num_paths} paths, live fraction {fraction:.2f}."
+        )
 
     def reset(self, env_ids: Sequence[int] | None = None) -> dict[str, float]:
         env_ids_t = self._env_ids(env_ids)
@@ -395,6 +397,15 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
         asset.set_joint_position_target(saved_pos)
         asset.set_joint_velocity_target(saved_vel)
         self._goals_ready = True
+
+    def _curriculum_fraction_on(self) -> float:
+        """Share the BC curriculum will write at its switch. 0 when that term is absent."""
+        curriculum = getattr(getattr(self._env, "cfg", None), "curriculum", None)
+        term = getattr(curriculum, "expert_bc_enable", None) if curriculum is not None else None
+        params = getattr(term, "params", None) if term is not None else None
+        if not isinstance(params, dict):
+            return 0.0
+        return float(params.get("fraction_on", 0.0))
 
     def _check_scale(self) -> None:
         if self._scale_checked:

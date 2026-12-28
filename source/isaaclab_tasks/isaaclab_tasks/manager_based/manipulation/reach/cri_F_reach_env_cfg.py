@@ -82,7 +82,7 @@ import isaaclab_tasks.manager_based.manipulation.reach.mdp as mdp
 _ONE_SHOT_UNTIL = 48 * 4000
 # The filter and the tracking penalties switch together.
 _FILTER_ON_STEP = 48 * 8000
-# Expert BC weight is 0 until this step, then the configured flat weight.
+# Expert share and BC weight stay 0 until this step, then fraction_on and lambda_on.
 # The same step turns on the time-aligned expert command and the path weight.
 _EXPERT_BC_ON_STEP = 48 * 8000
 # After the flat lambda_on, the floor becomes 0. The cap stays.
@@ -385,12 +385,14 @@ class CRIFCurriculumCfg:
     redrawn inside the episode. At ``_FILTER_ON_STEP`` the pose-tracking
     penalties go to 0. ``action_rate`` goes to 0, and a 10% step pays −2
     once the filter is on. ``ovf_rewind_bonus`` is −0.02, then −1.
-    ``is_alive`` is 0, then −2, then −6. The expert loss weight is 0 until
-    ``_EXPERT_BC_ON_STEP``, then ``lambda_on``. From that step the expert
-    command follows the c-spline sample, the mask stays on until the episode
-    resets, and each path has the same weight. On a torque command the
-    path loss matches ``tau``. On a velocity command the path loss matches
-    ``qd``. After the path the loss holds ``q_reach``.
+    ``is_alive`` is 0, then −2, then −6. Until ``_FILTER_ON_STEP`` the
+    expert share and loss weight stay 0, so resets are ordinary reaches.
+    From that step ``expert_fraction`` is ``fraction_on`` and the loss
+    weight is ``lambda_on``. The expert command follows the c-spline
+    sample, the mask stays on until the episode resets, and each path has
+    the same weight. On a torque command the path loss matches ``tau``.
+    On a velocity command the path loss matches ``qd`` and ``q``. After
+    the path the loss holds ``q_reach``.
     """
 
     # −0.02 until iteration 4000, then −1.
@@ -485,15 +487,17 @@ class CRIFCurriculumCfg:
             },
         },
     )
-    # Weight 0 until the filter step, then ``lambda_on``. The same step follows
-    # the next c-spline sample on every control step. Listed before the
-    # release so a later step can drop the floor after this term writes the weight.
+    # Share and weight 0 until the filter step, then ``fraction_on`` and
+    # ``lambda_on``. The same step follows the next c-spline sample on every
+    # control step. Listed before the release so a later step can drop the
+    # floor after this term writes the weight.
     expert_bc_enable = CurrTerm(
         func=mdp.expert_bc_enable_curriculum,
         params={
-            "switch_step": 1,
+            "switch_step": _FILTER_ON_STEP,
             "command_name": "ee_pose",
-            "lambda_on": 0.1,
+            "lambda_on": 0.8,
+            "fraction_on": 0.8,
         },
     )
     # # At this step the expert floor becomes 0. The lambda_on cap stays.

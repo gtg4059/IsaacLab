@@ -509,13 +509,16 @@ def hold_steps_by_step(
 
 
 class expert_bc_enable_curriculum(ManagerTermBase):
-    """Hold the expert loss at 0 until ``switch_step``, then a flat weight.
+    """Hold the expert off until ``switch_step``, then a flat weight and path share.
 
-    Before the step, ``expert_lambda_min`` and ``expert_lambda_max`` are 0.
-    At the step and after, both are ``lambda_on``, so the reach-time schedule
-    cannot move the weight. ``expert_bc_release_curriculum`` is the later term
-    in the same pass: it may set the floor back to 0 after this write.
-    A resumed run applies the same step through ``common_step_counter``.
+    Before the step, ``expert_lambda_min`` and ``expert_lambda_max`` are 0 and
+    ``expert_fraction`` is 0, so resets stay ordinary reaches. At the step and
+    after, both lambdas are ``lambda_on`` and the share is ``fraction_on``.
+    The reach-time schedule cannot move the weight.
+    ``expert_bc_release_curriculum`` is the later term in the same pass: it
+    may set the floor back to 0 after this write. A resumed run applies the
+    same step through ``common_step_counter``. The spline table still loads
+    at command init from ``fraction_on``, while the live share stays 0.
     """
 
     def __init__(self, cfg: CurriculumTermCfg, env: ManagerBasedRLEnv):
@@ -523,6 +526,7 @@ class expert_bc_enable_curriculum(ManagerTermBase):
         self._switch_step = int(cfg.params["switch_step"])
         self._command_name = str(cfg.params.get("command_name", "ee_pose"))
         self._lambda_on = float(cfg.params.get("lambda_on", 0.5))
+        self._fraction_on = float(cfg.params.get("fraction_on", 0.7))
         self._announced = False
 
     def _spline_command(self):
@@ -538,23 +542,29 @@ class expert_bc_enable_curriculum(ManagerTermBase):
         switch_step: int,
         command_name: str = "ee_pose",
         lambda_on: float = 0.5,
+        fraction_on: float = 0.7,
     ) -> float:
-        del switch_step, command_name, lambda_on
+        del switch_step, command_name, lambda_on, fraction_on
         command = self._spline_command()
         if command is None:
             return 0.0
         if int(env.common_step_counter) < self._switch_step:
             command.cfg.expert_lambda_min = 0.0
             command.cfg.expert_lambda_max = 0.0
+            command.cfg.expert_fraction = 0.0
             command.cfg.expert_closed_loop = False
             command.cfg.expert_path_balance = False
             return 0.0
         command.cfg.expert_lambda_min = self._lambda_on
         command.cfg.expert_lambda_max = self._lambda_on
+        command.cfg.expert_fraction = self._fraction_on
         command.cfg.expert_closed_loop = True
         command.cfg.expert_path_balance = True
         if not self._announced:
-            print(f"[INFO] Expert BC on from step {self._switch_step} at weight {self._lambda_on}.")
+            print(
+                f"[INFO] Expert BC on from step {self._switch_step} "
+                f"at weight {self._lambda_on}, fraction {self._fraction_on}."
+            )
             self._announced = True
         return self._lambda_on
 

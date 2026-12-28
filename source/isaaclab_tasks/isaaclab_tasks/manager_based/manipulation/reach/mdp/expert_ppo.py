@@ -9,9 +9,9 @@ The expert group carries the current arm state, the path targets
 ``q``, ``qd``, ``qdd``, ``tau``, a mask, a hold flag, and the
 inverse-dynamics mass and bias. On a torque command the path loss
 matches ``tau`` only. On a velocity command the path loss matches
-``qd`` only. After the path the loss uses only the joint angle at
-reach, ``q_reach``. The actor and the critic do not read the expert
-group.
+``qd`` and the joint angle ``q``. After the path the loss uses only
+the joint angle at reach, ``q_reach``. The actor and the critic do
+not read the expert group.
 """
 
 from __future__ import annotations
@@ -232,6 +232,7 @@ class ExpertPPO(PPO):
         # (qd_end - qd) / dt pulled the reaching policy off the path.
         if velocity:
             path_err = (qd_end - qd_target).pow(2).mean(dim=-1)
+            path_err = path_err + (q_pred - q_target).pow(2).mean(dim=-1)
         else:
             tau_cmd = torch.bmm(mass, qdd_cmd.unsqueeze(-1)).squeeze(-1) + bias
             path_err = (tau_cmd - tau_target).pow(2).mean(dim=-1)

@@ -219,8 +219,9 @@ class UR10CRIFReachEnvCfg(CRIFReachEnvCfg):
             mode="startup",
             params={"asset_cfg": SceneEntityCfg("robot"), "limit_rad": position_stop},
         )
-        # Temporary: 0.95 so the fast-path learning speed can be measured.
-        self.commands.ee_pose = _with_spline_expert(self.commands.ee_pose, 0.2)
+        # Live share stays 0 until _FILTER_ON_STEP. The table still loads
+        # because expert_bc_enable carries fraction_on.
+        self.commands.ee_pose = _with_spline_expert(self.commands.ee_pose, 0.0)
         # Weight 0 until expert_bc_enable. That term writes a flat lambda_on.
         # On the path the loss matches table tau. After the path the
         # loss holds q_reach only.
