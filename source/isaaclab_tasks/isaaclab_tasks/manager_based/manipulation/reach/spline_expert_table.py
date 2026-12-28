@@ -18,8 +18,8 @@ start state, the final arm joints, and one clipped acceleration command per
 environment step.
 The CSV samples are not on the 1/15 s step, so joint position and velocity
 are interpolated onto that grid from the first sample. ``qdd`` is
-``(qd(t+dt) - qd(t)) / dt`` in rad/s², without the 7.5 clip. The stored
-``actions`` remain ``clip(qdd / 7.5, -1, 1)``. ``tau`` is the inverse-dynamics
+``(qd(t+dt) - qd(t)) / dt`` in rad/s², without the 15 clip. The stored
+``actions`` remain ``clip(qdd / 15, -1, 1)``. ``tau`` is the inverse-dynamics
 torque of that ``q``, ``qd``, and ``qdd``. ``q_reach`` is the joint angle at
 the end of the path. ``tau_reach`` is the torque at ``q_reach``, ``qd = 0``,
 ``qdd = 0``.
@@ -47,7 +47,7 @@ _LONG_S = 6.0
 # CRI duration / original duration. At this multiple the long motion is left out.
 _SLOWDOWN = 1.5
 STEP_DT_S = 1.0 / 15.0
-ACTION_SCALE = 7.5
+ACTION_SCALE = 15.0
 _NPZ = Path(__file__).resolve().parent / "data" / "ur10_short_spline_expert.npz"
 _ORIG_SUMMARY = Path("/home/robotics/Case_7/KHU_Example_Output/KHU_Example_Summary.csv")
 _TIME_COL = 4

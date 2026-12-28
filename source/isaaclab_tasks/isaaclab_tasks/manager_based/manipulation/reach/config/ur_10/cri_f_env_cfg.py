@@ -127,7 +127,7 @@ _UR10_JOINT_POSITION_RANGE: dict[str, tuple[float, float]] = {
 
 @configclass
 class UR10CRIFReachEnvCfg(CRIFReachEnvCfg):
-    """UR10 reach with the CRI-F filter off until iteration 12000."""
+    """UR10 reach with the CRI-F filter off until the curriculum turns it on."""
 
     def __post_init__(self):
         super().__post_init__()
@@ -221,8 +221,7 @@ class UR10CRIFReachEnvCfg(CRIFReachEnvCfg):
         )
         # Temporary: 0.95 so the fast-path learning speed can be measured.
         self.commands.ee_pose = _with_spline_expert(self.commands.ee_pose, 0.2)
-        # Weight 0 until expert_bc_enable. That term writes a flat 0.5, and
-        # expert_bc_release later sets the floor to 0 while the cap stays 0.5.
+        # Weight 0 until expert_bc_enable. That term writes a flat lambda_on.
         # On the path the loss matches table tau. After the path the
         # loss holds q_reach only.
         self.commands.ee_pose.expert_lambda_max = 0.0

@@ -7,21 +7,23 @@
 
 A reach ends the episode and pays 600. The target is not redrawn inside
 that episode. The next target is the one drawn for the following episode.
-``is_alive`` is 0 until iteration 6000, then −2, and −4 once the filter is on.
+``is_alive`` is 0 until iteration 6000, then −2, and −6 at ``_FILTER_ON_STEP``.
 
 Until ``48 * 8000`` the sent command is the inverse-dynamics torque of the
-policy acceleration, and a raw CRI above 1.06 pays :func:`mdp.ovf_rewind_bonus`.
-After that step the filter holds the sent command at 0.96 and the
-pose-tracking penalties go to 0. The OVF term still reads the unfiltered
-command, so a raw peak above 1.06 keeps paying. The sent command is a
-shortened QP step along the approach gradient. A step that is still over
+policy acceleration, and a raw CRI above 0.96 pays :func:`mdp.ovf_rewind_bonus`.
+After that step the pose-tracking penalties go to 0. The filter curriculum
+is off, so training still sends the unfiltered command. Play turns the
+filter on and holds the sent command at 0.96. The OVF term still reads the
+unfiltered command, so a raw peak above 0.96 keeps paying. The sent command
+is a shortened QP step along the approach gradient. A step that is still over
 0.96 is multiplied once by that step's approach-gradient scale.
 A prediction that is still at or above 0.96 is sent at 10% speed in training,
 without another forward. Play forwards 0.12 speed once and sends it only when
 that forward is at or under 0.96. Play replaces the stored CRI with
 ``CRI(q_sent, qd_scaled)`` and keeps the certificate peak from before that
 replacement. ``q_sent`` is ``q + qd_end * dt`` for that scaled end velocity.
-From the same step, ``action_rate`` is 0 and each 10% step pays weight −1.
+From the same step, ``action_rate`` is 0 and each 10% step pays weight −2
+once the filter is on.
 The stored CRI in training is the DLL certificate of that end state. A QP
 step that changes the end velocity stores ``AtMotionState(q_sent, qd_sent)``.
 A 10% step does not replace it. The observation is that prediction from the
@@ -83,7 +85,7 @@ _FILTER_ON_STEP = 48 * 8000
 # Expert BC weight is 0 until this step, then the configured flat weight.
 # The same step turns on the time-aligned expert command and the path weight.
 _EXPERT_BC_ON_STEP = 48 * 8000
-# After the flat 0.5, the floor becomes 0. The 0.5 cap stays.
+# After the flat lambda_on, the floor becomes 0. The cap stays.
 # _EXPERT_BC_RELEASE_STEP = 48 * 24000
 
 
@@ -266,8 +268,8 @@ class CRIFRewardsCfg:
         weight=-0.1,
         params={"asset_cfg": SceneEntityCfg("robot", body_names="ee_link"), "command_name": "ee_pose"},
     )
-    # Soft line at 1.06 on the raw CRI of the policy command. y = 0 at or below it.
-    # Above it, y = max raw CRI - 1.06. Weight is -0.02, then -20, then 0.
+    # Soft line at 0.96 on the raw CRI of the policy command. y = 0 at or below it.
+    # Above it, y = max raw CRI - 0.96. Weight is -0.02, then -1.
     # Crossing 1.2 rolls the arm back and does not end the episode.
     ovf_rewind_bonus = RewTerm(
         func=mdp.ovf_rewind_bonus,
@@ -277,10 +279,10 @@ class CRIFRewardsCfg:
     termination_penalty = RewTerm(func=mdp.is_terminated, weight=0.0)
     # −0.1 until _FILTER_ON_STEP, then 0.
     action_rate = RewTerm(func=mdp.action_rate_l2_clamped, weight=-0.1)
-    # 0 until _FILTER_ON_STEP, then −1. y = 1 only on a 10% step.
+    # 0 until _FILTER_ON_STEP, then −2. y = 1 only on a 10% step.
     hard_scale_penalty = RewTerm(func=mdp.hard_scale_penalty, weight=0.0)
     dof_acc_l2 = RewTerm(func=mdp.joint_acc_l2, weight=-1.0e-7)
-    # 0 until iteration 6000, then −2, then −4 when the filter turns on.
+    # 0 until iteration 6000, then −2, then −6 at _FILTER_ON_STEP.
     is_alive = RewTerm(
         func=mdp.is_alive_time_ramp,
         weight=0.0,
@@ -380,19 +382,18 @@ class CRIFCurriculumCfg:
     """CRI-F schedule. One iteration is 48 env steps.
 
     A reach ends the episode and pays 600 for the whole run. The target is not
-    redrawn inside the episode. The filter turns on at ``_FILTER_ON_STEP``, and
-    the pose-tracking penalties go to 0. ``action_rate`` goes to 0, and a 10%
-    step pays −1. ``ovf_rewind_bonus`` is −0.02, then −20, then 0.
-    ``is_alive`` is 0, then −2, then −4. The expert loss weight is 0 until
-    the filter turns on, then ``lambda_on``. From that step the expert
+    redrawn inside the episode. At ``_FILTER_ON_STEP`` the pose-tracking
+    penalties go to 0. ``action_rate`` goes to 0, and a 10% step pays −2
+    once the filter is on. ``ovf_rewind_bonus`` is −0.02, then −1.
+    ``is_alive`` is 0, then −2, then −6. The expert loss weight is 0 until
+    ``_EXPERT_BC_ON_STEP``, then ``lambda_on``. From that step the expert
     command follows the c-spline sample, the mask stays on until the episode
     resets, and each path has the same weight. On a torque command the
     path loss matches ``tau``. On a velocity command the path loss matches
     ``qd``. After the path the loss holds ``q_reach``.
-    At iteration 24000 the floor becomes 0 and the cap stays.
     """
 
-    # −0.02 until iteration 4000, −20 until the filter turns on, then 0.
+    # −0.02 until iteration 4000, then −1.
     ovf_rewind_bonus_weight = CurrTerm(
         func=mdp.modify_term_cfg,
         params={
@@ -456,7 +457,7 @@ class CRIFCurriculumCfg:
             },
         },
     )
-    # −1 on a step the 0.1 scale actually sent. Same step as the filter.
+    # −2 on a step the 0.1 scale actually sent. Same step as the filter.
     hard_scale_penalty_weight = CurrTerm(
         func=mdp.modify_term_cfg,
         params={
@@ -469,7 +470,7 @@ class CRIFCurriculumCfg:
             },
         },
     )
-    # −2 from iteration 6000, then −4 when the filter turns on.
+    # −2 from iteration 6000, then −6 at _FILTER_ON_STEP.
     is_alive_weight = CurrTerm(
         func=mdp.modify_term_cfg,
         params={
@@ -495,7 +496,7 @@ class CRIFCurriculumCfg:
             "lambda_on": 0.1,
         },
     )
-    # # At this step the expert floor becomes 0. The 0.5 cap stays.
+    # # At this step the expert floor becomes 0. The lambda_on cap stays.
     # expert_bc_release = CurrTerm(
     #     func=mdp.expert_bc_release_curriculum,
     #     params={
@@ -513,14 +514,14 @@ def apply_cri_f(cfg, *, joint_names: list[str], ee_body: str, arm_links: list[st
     filter decision variable is joint torque. ``AtMotionState`` supplies
     the forward difference of each collision-point CRI at ``q + qd_end * dt``.
     Once that flag is on, a certificate still at or above 0.96 is sent at 10% speed.
-    ``scale`` is 30 rad/s², which changes joint speed by 2 rad/s in one
+    ``scale`` is 15 rad/s², which changes joint speed by 1 rad/s in one
     1/15 s step. ``ee_body`` and ``arm_links`` replace the observation and
     reach-resample defaults for this robot.
     """
     cfg.actions.arm_action = mdp.JointAccelerationCriFilterActionCfg(
         asset_name="robot",
         joint_names=list(joint_names),
-        scale=7.5,
+        scale=15.0,
         use_default_offset=False,
         cri_limit=0.96,
         realized_cri_limit=0.96,
@@ -543,8 +544,9 @@ def apply_cri_f_vel(cfg, *, joint_names: list[str], ee_body: str, arm_links: lis
 
     The policy output is joint velocity. ``scale`` is 2 rad/s. ``run_cri_filter``
     takes that velocity, and with the filter on the library QP returns ``qd_cmd``.
-    ``filter_enabled`` stays false until play turns it on. ``ee_body`` and
-    ``arm_links`` replace the observation and reach-resample defaults.
+    ``filter_enabled`` stays false until the curriculum or play turns it on.
+    ``ee_body`` and ``arm_links`` replace the observation and reach-resample
+    defaults.
     """
     cfg.actions.arm_action = mdp.JointVelocityCriFilterActionCfg(
         asset_name="robot",

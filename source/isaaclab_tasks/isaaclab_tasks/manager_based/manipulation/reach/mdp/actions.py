@@ -982,9 +982,9 @@ class JointAccelerationCriFilterAction(JointVelocityCriFilterAction):
 class JointAccelerationCriFilterActionCfg(JointVelocityCriFilterActionCfg):
     """Configuration for :class:`JointAccelerationCriFilterAction`.
 
-    ``scale`` is rad/s². ``30`` changes joint speed by the previous velocity
-    scale, 2 rad/s, in one 1/15 s step. ``use_default_offset`` stays false so
-    a default joint velocity is not added to the acceleration.
+    ``scale`` is rad/s². ``15`` changes joint speed by 1 rad/s in one
+    1/15 s step. ``use_default_offset`` stays false so a default joint
+    velocity is not added to the acceleration.
     """
 
     class_type: type[ActionTerm] = JointAccelerationCriFilterAction
