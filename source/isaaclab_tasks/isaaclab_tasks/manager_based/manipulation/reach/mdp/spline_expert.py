@@ -17,9 +17,10 @@ sample further ahead, at most ``expert_match_window`` later, replaces it
 when that pose is within ``expert_match_limit`` and closer. The angle
 target is the selected sample, one step behind the previous next-sample
 target. Table ``qd``, ``qdd``, and ``tau`` keep the next-sample index.
-When the arm is behind the schedule or off the schedule pose, those three
-targets become the catch-up velocity, acceleration, and torque toward the
-angle target. The mask stays on until the episode resets. Past the last
+When the arm is behind the schedule or off the schedule pose, the angle
+target is at most two samples ahead of the nearest pose, and those three
+targets become the catch-up velocity, acceleration, and torque toward that
+nearer angle. The mask stays on until the episode resets. Past the last
 command, the target is ``q_reach``, the joint angle at the end of the
 path. ``qd = 0`` only after the arm is at ``q_reach``.
 A rollback to the spawn pose selects sample 0 again.
@@ -61,6 +62,8 @@ EXPERT_MASK_INDEX = 36
 EXPERT_HOLD_INDEX = 37
 EXPERT_MASS_INDEX = 38
 EXPERT_BIAS_INDEX = 74
+# Late catch-up aims at most this many pose samples ahead of the nearest pose.
+_CATCHUP_LEAD = 2
 
 
 class SplineExpertPoseCommand(UniformPoseTrigCommand):
@@ -279,7 +282,7 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
         mass: torch.Tensor,
         bias: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Replace table rates with catch-up rates when the arm is late or still off ``q_reach``."""
+        """When late, aim at most two samples ahead of the nearest pose and pack catch-up rates."""
         q_target, qd_target, qdd_target, tau_target, mask, hold = packed
         env_ids = active.nonzero(as_tuple=False).flatten()
         path = self.path_id[env_ids]
@@ -301,6 +304,12 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
         reach_gap = torch.linalg.norm(q_now - self._q_reach[path], dim=-1)
         hold_late = hold_on & (reach_gap > 0.05)
         use_catch = late | hold_late
+        at_floor = torch.linalg.norm(q_now - sched, dim=-1) <= self._sample_gap(path, floor)
+        next_idx = torch.minimum(floor + 1, length)
+        current_idx = torch.where(hold_on, length, torch.where(at_floor, next_idx, floor))
+        catch_idx = torch.minimum(current_idx, torch.minimum(nearest + _CATCHUP_LEAD, length))
+        q_catch = self._q[path, catch_idx]
+        q_target = torch.where(use_catch.unsqueeze(-1), q_catch, q_target)
         step_dt = float(self._step_dt)
         limit = self._speed_limit_row(q_now)
         qd_catch = ((q_target - q_now) / step_dt).clamp(-limit, limit)
