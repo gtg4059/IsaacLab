@@ -491,7 +491,7 @@ class CRIFCurriculumCfg:
     expert_bc_enable = CurrTerm(
         func=mdp.expert_bc_enable_curriculum,
         params={
-            "switch_step": _EXPERT_BC_ON_STEP,
+            "switch_step": 1,
             "command_name": "ee_pose",
             "lambda_on": 0.1,
         },
