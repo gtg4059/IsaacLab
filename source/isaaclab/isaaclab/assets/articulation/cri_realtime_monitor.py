@@ -385,7 +385,7 @@ def configure_cri_filter(
 
     ``cri_limit``는 접근 성분 ``dir · v_lin``을 빼기 시작하는 점별 기준이다.
     0.9이면 그 점만 감속하고, 9채널 최댓값이 0.96이면 요청을 유지한다.
-    넘침 판정 0.96은 OVF와 되감기에 두고 여기로 넣지 않는다.
+    넘침 판정 0.96은 OVF와 rollback에 두고 여기로 넣지 않는다.
     """
     _call_service(solver_service, "set_cri_filter_limit", "RunSolver_CUDA_SetCriFilterLimit", cri_limit)
     _call_service(solver_service, "set_cbf_alpha", "RunSolver_CUDA_SetCbfAlpha", alpha)

@@ -230,7 +230,7 @@ def _apply_same_start(base, start: dict) -> None:
 
     ``reset`` clears the episode, then this overwrites the arm and the target
     so a later policy does not draw a new start. The stored spawn is the pose
-    an OVF or box rewind returns to.
+    an OVF or box rollback returns to.
     """
     from isaaclab_tasks.manager_based.manipulation.reach.mdp.observations import sync_simpnet_obstacle_visuals
 
@@ -678,10 +678,10 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         clip_saved[index] = True
         print(f"[INFO] OVF clip written: {path}  frames={len(frames)}", flush=True)
     def _record_first_rewind() -> None:
-        """Roll many envs until one rewinds, then film that env's poses on env 0.
+        """Roll many envs until one rolls back, then film that env's poses on env 0.
 
         The filter keeps a single-env replay under the barrier. A rejected
-        correction, or a link tube meeting a box, still rewinds in a large batch.
+        correction, or a link tube meeting a box, still rolls the arm back in a large batch.
         """
         import imageio.v2 as imageio
         import numpy as np
@@ -743,7 +743,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
                     live_frames.append(np.array(shot, copy=True))
             cri_up = ovf_now > prev_ovf
             box_up = obs_now > prev_obs
-            # The first steps are spawn overlaps. A rewind video needs the arm to have moved.
+            # The first steps are spawn overlaps. A rollback video needs the arm to have moved.
             moved = base.episode_length_buf >= 8
             fresh = (cri_up | box_up) & moved
             if hit is None and bool(fresh.any()):
@@ -1083,7 +1083,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         new_policy = version.parse(installed_version) >= version.parse("4.0.0")
         print(f"[FILTERED-OVF] envs={n_env} want={want} max_steps={max_steps}", flush=True)
         for step in range(1, max_steps + 1):
-            # Pose before this command. A rewind inside the step puts the arm
+            # Pose before this command. A rollback inside the step puts the arm
             # back at the spawn, so the clip has to keep this earlier pose.
             history.append(
                 {
@@ -1187,7 +1187,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         env.close()
         return
 
-    # Headless rewind tally. One step is one env. An episode counts when it ends.
+    # Headless rollback tally. One step is one env. An episode counts when it ends.
     rewind_stats = os.environ.get("SFD_PLAY_REWIND_STATS") == "1"
     rewind_events = 0
     rewind_env_steps = 0
@@ -1197,7 +1197,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     rewind_ep_count = None
     rewind_limit = int(os.environ.get("SFD_PLAY_REWIND_STEPS", "0") or "0")
 
-    # Command versus the joint state at the end of the control interval, before rewind.
+    # Command versus the joint state at the end of the control interval, before rollback.
     track_stats = os.environ.get("SFD_PLAY_TRACK_STATS") == "1"
     track = None
     if track_stats:

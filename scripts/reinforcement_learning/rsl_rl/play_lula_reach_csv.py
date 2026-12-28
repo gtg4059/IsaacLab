@@ -14,7 +14,7 @@ Exports the same CSV schema as :mod:`play_reach_csv`:
 * ``reach_summary.csv`` — aggregate reach rate
 
 The cubic is logged until ``traj_duration`` (scaled by playback speed). A reach gate does not
-end the log. The CRI rewind event is removed so the cubic plays through. CRI is still
+end the log. The CRI rollback event is removed so the cubic plays through. CRI is still
 computed and written to the trajectory CSV. ``reach_event`` remains a per-step column.
 
 Prerequisites: Isaac Sim extensions ``isaacsim.robot_motion.lula`` and
@@ -675,7 +675,7 @@ def main():
         print("[INFO] OVF termination: disabled (--no_ovf)")
     else:
         print(f"[INFO] OVF termination: enabled (threshold {float(args_cli.ovf_threshold):g})")
-    print("[INFO] CRI rewind: disabled. The cubic plays through, and max_CRI / CRI_* stay in the CSV.")
+    print("[INFO] CRI rollback: disabled. The cubic plays through, and max_CRI / CRI_* stay in the CSV.")
     print(
         "[INFO] Disable reach_success reset: "
         f"{'no (--keep_reach_success_term)' if args_cli.keep_reach_success_term else 'yes'}"

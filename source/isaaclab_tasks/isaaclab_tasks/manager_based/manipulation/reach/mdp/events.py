@@ -243,7 +243,7 @@ def _rewind_spline_sample(env: ManagerBasedEnv, env_ids: torch.Tensor) -> None:
 def rewind_arm_on_cri_limit(
     env: ManagerBasedEnv, env_ids: torch.Tensor | None, enabled: bool | float = True
 ) -> None:
-    """Rewind to the stored spawn when CRI crosses a limit.
+    """Rollback to the stored spawn when CRI crosses a limit.
 
     ``enabled`` is the curriculum toggle for the OVF threshold in
     ``terminations.OVF``. The peak is the stored CRI or, when play has
@@ -317,7 +317,7 @@ def rewind_arm_on_obstacle_collision(
     """Put the arm back at its spawn when a link tube meets a box.
 
     The episode keeps running. Envs that reset on this step are left as the
-    reset wrote them. ``enabled`` is accepted so the term matches the CRI rewind.
+    reset wrote them. ``enabled`` is accepted so the term matches the CRI rollback.
     """
     if not enabled or not hasattr(env, "_reach_spawn_joint_pos"):
         return

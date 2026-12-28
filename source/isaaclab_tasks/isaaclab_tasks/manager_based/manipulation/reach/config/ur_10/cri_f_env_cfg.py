@@ -192,7 +192,7 @@ class UR10CRIFReachEnvCfg(CRIFReachEnvCfg):
         self.commands.ee_pose.ranges.pitch = (-math.pi, math.pi)
         self.commands.ee_pose.ranges.yaw = (-math.pi, math.pi)
 
-        # A timeout draws a new IK pose. A CRI rewind restores this episode's spawn.
+        # A timeout draws a new IK pose. A CRI rollback restores this episode's spawn.
         if _UR10_START_IK:
             use_ee_ik_reset(self, _UR10_ARM_JOINTS, "ee_link", ik_solver="analytical")
         else:
@@ -231,7 +231,7 @@ class UR10CRIFReachEnvCfg(CRIFReachEnvCfg):
 
 @configclass
 class UR10CRIFReachEnvCfg_PLAY(UR10CRIFReachEnvCfg):
-    """UR10 play. One env, no observation noise, filter on, rewind above OVF."""
+    """UR10 play. One env, no observation noise, filter on, rollback above OVF."""
 
     def __post_init__(self):
         super().__post_init__()

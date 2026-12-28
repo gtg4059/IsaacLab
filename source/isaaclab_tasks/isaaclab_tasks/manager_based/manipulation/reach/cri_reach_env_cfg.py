@@ -5,7 +5,7 @@
 
 """CRI-aware reach environment (UR_CRI_recurr style).
 
-Episodes end on reach or the horizon. Max CRI above 1.99 rewinds the arm to
+Episodes end on reach or the horizon. Max CRI above 1.99 rolls the arm back to
 the attempt's start pose and does not end the episode. From 1.2 up to that
 line the arm stays and the step pays the soft penalty on the raw command.
 CRI-F leaves the filter off until 48 * 25000, then holds the sent command at
@@ -260,7 +260,7 @@ class CRIRewardsCfg:
     # y = max raw CRI - 1.2. Until 48 * 25000 the CRI-F filter is off, so
     # this is the sent command. After that the filter holds the sent command
     # at 0.96 and this term still reads the unfiltered command. Crossing
-    # 1.99 rewinds the arm and does not end the episode. Weight steps from
+    # 1.99 rolls the arm back and does not end the episode. Weight steps from
     # −0.5 to −25 at 48 * 2000. Return is weight * y * dt.
     ovf_rewind_bonus = RewTerm(
         func=mdp.ovf_rewind_bonus,
@@ -276,7 +276,7 @@ class CRIRewardsCfg:
         weight=-0.0,
         params={"ramp_start_s": 8.0, "ramp_end_s": 16.0, "initial": 1.0, "final": 1.0},
     )
-    # 0 until clean_attempt_time_weight. Paid on a reach, for attempts rewound
+    # 0 until clean_attempt_time_weight. Paid on a reach, for attempts rolled back
     # earlier in that episode. A horizon timeout pays nothing.
     clean_attempt_time = RewTerm(func=mdp.clean_attempt_time_bonus, weight=0.0)
     # One-shot +1 on the arrival step. weight * dt ≈ +40.
@@ -336,7 +336,7 @@ class CRICurriculumCfg:
     #     },
     # )
 
-    # # Soft until this step, then rewind to the spawn on a crossing.
+    # # Soft until this step, then rollback to the spawn on a crossing.
     # rewind_on_cri = CurrTerm(
     #     func=mdp.modify_term_cfg,
     #     params={
@@ -349,7 +349,7 @@ class CRICurriculumCfg:
     #         },
     #     },
     # )
-    # # Penalty while the rewind is off. Weight 0 once the rewind turns on.
+    # # Penalty while the rollback is off. Weight 0 once the rollback turns on.
     # ovf_rewind_bonus_weight = CurrTerm(
     #     func=mdp.modify_term_cfg,
     #     params={

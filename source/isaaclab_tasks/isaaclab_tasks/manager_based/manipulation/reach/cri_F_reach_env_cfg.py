@@ -25,12 +25,12 @@ From the same step, ``action_rate`` is 0 and each 10% step pays weight −1.
 The stored CRI in training is the DLL certificate of that end state. A QP
 step that changes the end velocity stores ``AtMotionState(q_sent, qd_sent)``.
 A 10% step does not replace it. The observation is that prediction from the
-previous step. Rewind, in training and in play, uses the larger of the stored
+previous step. Rollback, in training and in play, uses the larger of the stored
 CRI and that certificate peak, and returns the arm when it exceeds
 ``terminations.OVF``.
 ``Episode_CRI_Filter/filtered_ovf`` stays 0.
 The episode keeps its goal. Play records the attempt that starts at an OVF
-rewind.
+rollback.
 
 The arm action calls ``run_cri_filter`` so the CRI observation stays
 :func:`mdp.cri_filter_pre`. ``filter_enabled`` is False until the curriculum
@@ -268,7 +268,7 @@ class CRIFRewardsCfg:
     )
     # Soft line at 1.06 on the raw CRI of the policy command. y = 0 at or below it.
     # Above it, y = max raw CRI - 1.06. Weight is -0.02, then -20, then 0.
-    # Crossing 1.2 rewinds the arm and does not end the episode.
+    # Crossing 1.2 rolls the arm back and does not end the episode.
     ovf_rewind_bonus = RewTerm(
         func=mdp.ovf_rewind_bonus,
         weight=-0.02,
@@ -348,7 +348,7 @@ class CRIFEventCfg:
                 "wrist_2_joint": (0.0, 0.0),
                 "wrist_3_joint": (0.0, 0.0),
             },
-            # A timeout is a new episode, so it draws a new arm. An OVF rewind
+            # A timeout is a new episode, so it draws a new arm. An OVF rollback
             # restores this episode's spawn and does not run this event.
             "keep_failed_spawn": False,
         },
@@ -534,7 +534,7 @@ def apply_cri_f(cfg, *, joint_names: list[str], ee_body: str, arm_links: list[st
     cfg.observations.policy.ee_pose_error.params["asset_cfg"].body_names = [ee_body]
     cfg.observations.policy.link_lin_vel.params["asset_cfg"].body_names = list(arm_links)
     cfg.events.resample_ee_pose_on_reach.params["asset_cfg"].body_names = [ee_body]
-    # A timeout is a new episode, so it draws a new arm. An OVF rewind does not.
+    # A timeout is a new episode, so it draws a new arm. An OVF rollback does not.
     cfg.events.reset_robot_joints.params["keep_failed_spawn"] = False
 
 
@@ -567,7 +567,7 @@ def apply_cri_f_vel(cfg, *, joint_names: list[str], ee_body: str, arm_links: lis
 
 
 def apply_cri_f_play(cfg) -> None:
-    """Play: filter from the first step, end on the first reach, rewind above OVF.
+    """Play: filter from the first step, end on the first reach, rollback above OVF.
 
     A prediction at or above 0.96 is forwarded once at 0.12 of the end velocity.
     That forward is AtMotionState at ``q + qd_end * dt`` of the
@@ -585,7 +585,7 @@ def apply_cri_f_play(cfg) -> None:
         cfg.curriculum.cri_filter_enabled = None
     if hasattr(cfg.events, "rewind_on_cri"):
         cfg.events.rewind_on_cri.params["enabled"] = True
-    # A timeout does not restore the attempt's spawn. The OVF rewind does.
+    # A timeout does not restore the attempt's spawn. The OVF rollback does.
     cfg.events.reset_robot_joints.params["keep_failed_spawn"] = False
 
 

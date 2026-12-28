@@ -1567,7 +1567,7 @@ class ArticulationData:
         ``cri_limit`` is where ``h(u)`` is zero: ``h = limit - F/F_iso``.
         Every control tick solves the level QP. Joint velocity is the input.
         Force and pressure rows each keep ``h(u^k) + g·(u - u^k) >= 0``.
-        Rewards, rewind, and the CRI observation read the DLL output of that
+        Rewards, rollback, and the CRI observation read the DLL output of that
         command. A command the filter changed is stored at the limit. With the
         filter off they read the raw forward.
 
@@ -2274,7 +2274,7 @@ class ArticulationData:
         n = int(qd_cmd.shape[0])
         self._write_hard_scaled_rows(torch.zeros(n, dtype=torch.bool, device=qd_cmd.device))
         stored = self._CRI_float.data
-        # Play replaces this buffer with the slowed command. The OVF rewind
+        # Play replaces this buffer with the slowed command. The OVF rollback
         # still reads the certificate from before that replacement.
         self._remember_certificate_peak(stored, n, qd_cmd.device)
         if isinstance(stored, torch.Tensor):
@@ -2366,9 +2366,9 @@ class ArticulationData:
             self._hard_scaled_rows.copy_(mark)
 
     def _remember_certificate_peak(self, stored: torch.Tensor | None, n: int, device: torch.device) -> None:
-        """Keep the filter certificate peak for the OVF rewind.
+        """Keep the filter certificate peak for the OVF rollback.
 
-        Play writes the slowed command's CRI over the certificate. The rewind
+        Play writes the slowed command's CRI over the certificate. The rollback
         compares this peak with ``terminations.OVF``.
         """
         if isinstance(stored, torch.Tensor):

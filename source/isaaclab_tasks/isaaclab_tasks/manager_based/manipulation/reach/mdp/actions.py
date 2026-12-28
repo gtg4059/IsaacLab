@@ -50,11 +50,22 @@ class JointVelocitySplineOffsetActionCfg(JointVelocityActionCfg):
     class_type: type[ActionTerm] = JointVelocitySplineOffsetAction
 
 
+def _sync_cri_rollback_limit(env, cri_limit: float) -> None:
+    """Pass the caller OVF threshold to the DLL as the filter skip limit."""
+    term = getattr(env, "termination_manager", None)
+    names = getattr(term, "active_terms", None)
+    if term is None or names is None or "OVF" not in names:
+        return
+    threshold = float(term.get_term_cfg("OVF").params["threshold"])
+    if threshold > float(cri_limit):
+        os.environ["SFD_CRI_ROLLBACK"] = f"{threshold:.6g}"
+
+
 def _mark_filtered_cri_over(env, over: torch.Tensor, peak: torch.Tensor) -> None:
-    """Store the filter-limit rewind flag. CRI-F leaves it false.
+    """Store the filter-limit rollback flag. CRI-F leaves it false.
 
     The DLL certificate is not scored again on the arrived joint state, so
-    this flag does not rewind. ``rewind_arm_on_cri_limit`` still reads it.
+    this flag does not roll the arm back. ``rewind_arm_on_cri_limit`` still reads it.
     """
     flag = getattr(env, "_filtered_cri_over_limit", None)
     mark = over.detach().to(dtype=torch.bool)
@@ -139,6 +150,7 @@ class JointVelocityCriFilterAction(JointVelocityAction):
         if self._speed_limit is not None:
             # Same Joint_Speed_Limit the DLL clips before the certificate.
             qd_rl = qd_rl.clamp(-self._speed_limit, self._speed_limit)
+        _sync_cri_rollback_limit(self._env, float(self.cfg.cri_limit))
         cri_pre, delta, qd_cmd = self._asset.data.apply_cri_filter(qd_rl)
         if enabled and bool(self.cfg.hard_scale_check):
             cri_pre, qd_cmd = self._asset.data.recheck_hard_scaled_cri(
@@ -551,7 +563,7 @@ class JointVelocityCriFilterActionCfg(JointVelocityActionCfg):
     """CRI where ``h(x)`` is zero. A raw peak above this is projected back onto the barrier."""
 
     realized_cri_limit: float = 0.96
-    """Realized joint-state CRI that rewinds. Kept above ``cri_limit`` so tracking error does not cross it."""
+    """Realized joint-state CRI that rolls the arm back. Kept above ``cri_limit`` so tracking error does not cross it."""
 
     cbf_alpha: float = 0.02
     """Passed through to the library. The halfspace does not use this decay."""
@@ -1026,6 +1038,7 @@ class JointPositionCriFilterAction(RelativeJointPositionAction):
         dt = self._env.step_dt
         qd_nom = dq_rl / dt
         enabled = bool(self.cfg.filter_enabled)
+        _sync_cri_rollback_limit(self._env, float(self.cfg.cri_limit))
         cri_pre, delta, qd_cmd = self._asset.data.apply_cri_filter(qd_nom)
         if enabled and bool(self.cfg.hard_scale_check):
             cri_pre, qd_cmd = self._asset.data.recheck_hard_scaled_cri(
@@ -1114,7 +1127,7 @@ class JointPositionCriFilterActionCfg(RelativeJointPositionActionCfg):
     """CRI where ``h(x)`` is zero. A raw peak above this is projected back onto the barrier."""
 
     realized_cri_limit: float = 0.96
-    """Realized joint-state CRI that rewinds. Kept above ``cri_limit`` so tracking error does not cross it."""
+    """Realized joint-state CRI that rolls the arm back. Kept above ``cri_limit`` so tracking error does not cross it."""
 
     cbf_alpha: float = 0.02
     """Passed through to the library. The halfspace does not use this decay."""

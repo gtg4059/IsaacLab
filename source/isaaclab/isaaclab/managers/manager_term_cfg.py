@@ -350,7 +350,7 @@ class RewardTermCfg(ManagerTermBaseCfg):
     run_at_zero_weight: bool = False
     """Call the term when ``weight`` is 0 so its side effects still run.
 
-    The value added to the return stays 0. Use this when a term rewinds or
+    The value added to the return stays 0. Use this when a term rolls the arm back or
     otherwise updates the env and must keep doing so while its penalty is off.
     """
 

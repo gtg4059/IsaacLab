@@ -17,7 +17,7 @@ sample further ahead, at most ``expert_match_window`` later, replaces it
 when that pose is within ``expert_match_limit`` and closer. The mask stays
 on until the episode resets. Past the last command, the target is only
 ``q_reach``, the joint angle at the end of the path, with ``qd = 0``.
-A rewind to the spawn pose selects sample 0 again.
+A rollback to the spawn pose selects sample 0 again.
 The mask value is ``1 / path length`` so each path has the same weight in
 the behavior-cloning average.
 
@@ -426,7 +426,7 @@ def select_time_aligned_sample(
     """Pose-sample index whose acceleration is the expert target this step.
 
     ``issued`` is the sample this step must reach. It is 0 when the episode
-    starts and after a rewind. Otherwise it is one past the sample used at
+    starts and after a rollback. Otherwise it is one past the sample used at
     the previous step. ``length`` is the number of acceleration commands.
     Pose samples are ``0`` through ``length``. Column ``k`` of
     ``window_distance`` is the joint distance of pose ``min(issued + k, length)``.

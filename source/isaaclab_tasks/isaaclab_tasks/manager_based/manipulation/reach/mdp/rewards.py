@@ -172,7 +172,7 @@ class ReachSuccessCriteria(ManagerTermBase):
         """Mean and spread of arrival time and path detour, over successes in this reset.
 
         Arrival time, success count, and the near/far split use only arrivals
-        whose rewind count is still zero.
+        whose rollback count is still zero.
         """
         rewinds = getattr(self._env, "_ovf_rewind_count", None)
         if env_ids is None or isinstance(env_ids, slice):
@@ -205,7 +205,7 @@ class ReachSuccessCriteria(ManagerTermBase):
             else:
                 self._last_detour_std = 0.0
                 self._last_mid_spread = 0.0
-        # Time and success count: arrivals that never rewound. Short is < 0.6 m.
+        # Time and success count: arrivals that never rolled back. Short is < 0.6 m.
         if rewind_at is None:
             clean = arrived
         else:
@@ -955,16 +955,16 @@ def hard_scale_penalty(env: ManagerBasedRLEnv) -> torch.Tensor:
 
 
 class clean_attempt_time_bonus(ManagerTermBase):
-    """Pay back rewound attempts' ``is_alive`` only when the episode reaches.
+    """Pay back rolled-back attempts' ``is_alive`` only when the episode reaches.
 
-    A rewind moves that attempt's raw ``is_alive`` sum into an unpaid bank and
+    A rollback moves that attempt's raw ``is_alive`` sum into an unpaid bank and
     returns 0. The bank is paid on the reach-success step, so a later success
-    cancels the clock of the attempts rewound before it. The successful
+    cancels the clock of the attempts rolled back before it. The successful
     attempt's own clock stays. A horizon timeout pays 0, and ``reset`` drops
     the bank, so an episode that never reaches keeps every ``is_alive`` penalty.
 
     The reward manager multiplies by ``weight * dt``. Matching ``is_alive``'s
-    weight with the opposite sign cancels those rewound seconds. Rewind is
+    weight with the opposite sign cancels those rolled-back seconds. Rollback is
     predicted before the interval event runs. The OVF threshold counts only
     while ``rewind_on_cri`` is active. A realized CRI above the filter limit
     counts whenever ``filtered_ovf`` does. A CRI crossing that only pays the

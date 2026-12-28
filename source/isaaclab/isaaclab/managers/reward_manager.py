@@ -145,7 +145,7 @@ class RewardManager(ManagerBase):
         # iterate over all the reward terms
         for term_idx, (name, term_cfg) in enumerate(zip(self._term_names, self._term_cfgs)):
             # A zero weight adds nothing. Skip the call unless the term must
-            # still run, for example to rewind, while its penalty stays 0.
+            # still run, for example to rollback, while its penalty stays 0.
             if term_cfg.weight == 0.0 and not term_cfg.run_at_zero_weight:
                 self._step_reward[:, term_idx] = 0.0
                 continue

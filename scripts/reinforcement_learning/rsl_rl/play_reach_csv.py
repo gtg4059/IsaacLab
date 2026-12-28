@@ -213,7 +213,7 @@ parser.add_argument(
     action="store_true",
     default=False,
     help="Keep rewind_on_cri on a fixed KHU or task-traj rollout. "
-    "Default turns that rewind off so the logged path stays continuous.",
+    "Default turns that rollback off so the logged path stays continuous.",
 )
 parser.add_argument(
     "--enable_corruption",
@@ -1553,7 +1553,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         disable_ovf=bool(args_cli.no_ovf),
         ovf_threshold=float(args_cli.ovf_threshold),
     )
-    # Fixed c-spline tasks are compared as continuous motion. A rewind would
+    # Fixed c-spline tasks are compared as continuous motion. A rollback would
     # replace the learned path with the spawn pose.
     if (args_cli.task_traj_dir or args_cli.khu_zip) and hasattr(getattr(env_cfg, "events", None), "rewind_on_cri"):
         if args_cli.keep_rewind:
