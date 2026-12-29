@@ -11,9 +11,8 @@ onto a stiffness-0, damping-1e25 drive. ``run_cri_filter`` certifies
 start and goal as the torque plant. On the path the behavior-cloning angle
 target is one sample ahead of the floor sample. A late arm keeps that
 same floor-plus-one angle.
-The path loss matches ``q``. The angle loss is the exponential of the
-leaked accumulation of the delayed angle gap. An angle ahead of
-the target has loss 0. After the path the loss holds ``q_reach``.
+The path loss is the joint L2 from the one-step predicted pose to the
+nearest spline sample. After the path the loss holds ``q_reach``.
 """
 
 from isaaclab.utils import configclass
@@ -55,10 +54,9 @@ class UR10CRIFVelReachEnvCfg(UR10CRIFReachEnvCfg):
         # Live share starts at fraction_start. The table also loads from
         # fraction_on on expert_bc_enable. On the path the angle
         # target is one sample ahead of the floor sample. A late arm keeps
-        # that same floor-plus-one angle. The path loss matches q. The angle
-        # loss is the exponential of the leaked accumulation of the delayed
-        # angle gap. An angle ahead of the target has loss 0. After the path
-        # the loss holds q_reach.
+        # that same floor-plus-one angle. The path loss is the joint L2
+        # from the one-step predicted pose to the nearest spline sample.
+        # After the path the loss holds q_reach.
         self.commands.ee_pose.expert_fraction = 0.2
 
 

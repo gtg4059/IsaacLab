@@ -10,12 +10,10 @@ The expert group carries the current arm state, the path targets
 inverse-dynamics mass and bias, the leaked delayed-angle integral,
 the path index, and the angle-target sample. On both plants the path
 loss matches the joint angle ``q``.
-The angle target is one sample ahead of the floor sample, including
-when the arm is late. The angle loss is ``exp(gain * I) - 1`` on the
-leaked accumulation of the delayed angle gap. A predicted pose ahead
-of the angle target has loss 0 and adds 0 to that accumulation. After
-the path the hold loss uses the same accumulation on the gap to
-``q_reach``. The actor and the critic do not read the expert group.
+The path loss is the joint L2 from the one-step predicted pose to the
+nearest spline sample. After the path the hold loss is the joint L2 to
+``q_reach``. Time stays in the reward. The actor and the critic do not
+read the expert group.
 """
 
 from __future__ import annotations
@@ -25,18 +23,11 @@ import torch.nn as nn
 
 from rsl_rl.algorithms.ppo import PPO
 
-from isaaclab_tasks.manager_based.manipulation.reach.mdp.angle_lag_loss import (
-    accumulated_delay_loss,
-    delayed_angle_gap,
-    path_ahead,
-)
 from isaaclab_tasks.manager_based.manipulation.reach.mdp.spline_expert import (
     EXPERT_HOLD_INDEX,
-    EXPERT_INTEGRAL_INDEX,
     EXPERT_MASK_INDEX,
     EXPERT_OBS_WIDTH,
     EXPERT_PATH_INDEX,
-    EXPERT_TARGET_INDEX,
 )
 
 
@@ -220,14 +211,12 @@ class ExpertPPO(PPO):
             )
         q = expert[:, 0:6].detach()
         qd = expert[:, 6:12].detach()
-        q_target = expert[:, 12:18].detach()
-        # The expert vector still carries table qd, qdd, tau, mass, and bias.
-        # The path loss matches the one-step joint angle.
+        # The expert vector still carries table qd, qdd, tau, mass, bias,
+        # the delayed-angle integral, and the floor-plus-one sample.
+        # The path loss matches the one-step joint angle to the spline.
         mask = expert[:, EXPERT_MASK_INDEX].detach()
         hold = expert[:, EXPERT_HOLD_INDEX].detach()
-        angle_integral = expert[:, EXPERT_INTEGRAL_INDEX].detach()
         path = expert[:, EXPERT_PATH_INDEX].detach().to(dtype=torch.long)
-        target_index = expert[:, EXPERT_TARGET_INDEX].detach().to(dtype=torch.long)
         mean = self.actor.output_mean[:original_batch_size]
         if mean.shape[-1] != 6:
             raise RuntimeError(f"Actor mean width is {mean.shape[-1]}, expected 6.")
@@ -247,7 +236,7 @@ class ExpertPPO(PPO):
             qd_end = torch.maximum(torch.minimum(qd_end, limit), -limit)
             qdd_cmd = (qd_end - qd) / dt
         q_pred = q + qd_end * dt
-        q_err = _delayed_angle_loss(command, q_pred, q_target, angle_integral, path, target_index, hold, dt)
+        q_err = _path_angle_loss(command, q_pred, path, hold)
         per_env = q_err
         weight = mask.sum()
         if float(weight) <= 0.0:
@@ -255,22 +244,18 @@ class ExpertPPO(PPO):
         return (per_env * mask).sum() / weight
 
 
-def _delayed_angle_loss(
+def _path_angle_loss(
     command,
     q_pred: torch.Tensor,
-    q_target: torch.Tensor,
-    angle_integral: torch.Tensor,
     path: torch.Tensor,
-    target_index: torch.Tensor,
     hold: torch.Tensor,
-    dt: float,
 ) -> torch.Tensor:
-    """Exponential delayed-angle accumulation. A predicted pose ahead of the target has loss 0."""
+    """Joint L2 to the nearest spline sample. Hold uses ``q_reach``."""
     if getattr(command, "_actions", None) is None:
         return q_pred.sum(dim=-1) * 0.0
     path_safe = path.clamp(min=0)
     length = command._lengths[path_safe]
-    nearest_pred, _ = command._nearest_pose(path_safe, q_pred, length)
-    lag_pred = delayed_angle_gap(q_pred, q_target, nearest_pred, target_index, hold)
-    ahead = path_ahead(nearest_pred, target_index, hold)
-    return accumulated_delay_loss(angle_integral, lag_pred, dt, ahead)
+    _, nearest_dist = command._nearest_pose(path_safe, q_pred, length)
+    hold_on = hold > 0.5
+    reach_dist = torch.linalg.norm(q_pred - command._q_reach[path_safe], dim=-1)
+    return torch.where(hold_on, reach_dist, nearest_dist)

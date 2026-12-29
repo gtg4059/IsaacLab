@@ -24,14 +24,15 @@ command, the target is ``q_reach``, the joint angle at the end of the
 path. ``qd = 0`` only after the arm is at ``q_reach``.
 A rollback to the spawn pose selects sample 0 again.
 The mask value is ``1 / path length`` so each path has the same weight in
-the behavior-cloning average.
+the behavior-cloning average. The behavior-cloning loss is the joint L2
+from the one-step predicted pose to the nearest spline sample. Hold uses
+the joint L2 to ``q_reach``.
 
 The expert vector is current ``q``, current ``qd``, target ``q``, target
 ``qd``, target ``qdd``, target ``tau``, the mask, a hold flag, the
 joint-block mass matrix, the Coriolis-plus-gravity bias, the leaked
 accumulation of the delayed angle gap, the path index, and the
-angle-target sample. A pose ahead of that sample adds 0 to the
-accumulation.
+angle-target sample.
 """
 
 from __future__ import annotations

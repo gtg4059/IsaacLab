@@ -225,10 +225,9 @@ class UR10CRIFReachEnvCfg(CRIFReachEnvCfg):
         # Weight starts at lambda_start. expert_bc_enable writes a flat
         # lambda_start, then lambda_on at _FILTER_ON_STEP.
         # On the path the angle target is one sample ahead of the floor
-        # sample. A late arm keeps that same floor-plus-one angle. The path loss matches q.
-        # The angle loss is the exponential of the leaked accumulation of
-        # the delayed angle gap. An angle ahead of the target has loss 0.
-        # After the path the loss holds q_reach.
+        # sample. A late arm keeps that same floor-plus-one angle. The path
+        # loss is the joint L2 from the one-step predicted pose to the
+        # nearest spline sample. After the path the loss holds q_reach.
         self.commands.ee_pose.expert_lambda_max = 0.2
         self.commands.ee_pose.expert_lambda_min = 0.2
         self.commands.ee_pose.expert_closed_loop = True

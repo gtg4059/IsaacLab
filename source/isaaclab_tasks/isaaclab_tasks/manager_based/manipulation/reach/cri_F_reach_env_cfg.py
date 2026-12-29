@@ -396,11 +396,9 @@ class CRIFCurriculumCfg:
     sample, the mask stays on until the episode resets, and each path has
     the same weight. The angle target is one sample ahead of the floor
     sample. A late arm keeps that same floor-plus-one angle. On both
-    plants the path loss
-    matches ``q``.
-    The angle loss is the exponential of the leaked accumulation of the
-    delayed angle gap. An angle ahead of the target has loss 0 and adds
-    0 to that accumulation. After the path the loss holds ``q_reach``.
+    plants the path loss matches ``q``.
+    The path loss is the joint L2 from the one-step predicted pose to the
+    nearest spline sample. After the path the loss holds ``q_reach``.
     """
 
     # −0.02 until iteration 4000, then −1.
