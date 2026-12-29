@@ -7,9 +7,8 @@
 
 The expert group carries the current arm state, the path targets
 ``q``, ``qd``, ``qdd``, ``tau``, a mask, a hold flag, and the
-inverse-dynamics mass and bias. On an acceleration command the path
-loss matches table ``tau`` and the joint angle ``q``. On a
-velocity command the path loss matches the joint angle ``q``.
+inverse-dynamics mass and bias. On both plants the path loss matches
+the joint angle ``q``.
 When the arm is late, the angle target is one sample ahead of the
 nearest pose. The angle loss is the behind error, plus a penalty when
 the predicted gap does not shrink, plus the leaked accumulation of
@@ -227,15 +226,10 @@ class ExpertPPO(PPO):
         q = expert[:, 0:6].detach()
         qd = expert[:, 6:12].detach()
         q_target = expert[:, 12:18].detach()
-        # The expert vector still carries table qd and qdd. The velocity
-        # path loss does not match those rates.
-        _qd_target = expert[:, 18:24].detach()
-        _qdd_target = expert[:, 24:30].detach()
-        tau_target = expert[:, 30:36].detach()
+        # The expert vector still carries table qd, qdd, tau, mass, and bias.
+        # The path loss matches the one-step joint angle.
         mask = expert[:, 36].detach()
         hold = expert[:, 37].detach()
-        mass = expert[:, 38:74].detach().reshape(-1, 6, 6)
-        bias = expert[:, 74:80].detach()
         angle_integral = expert[:, EXPERT_INTEGRAL_INDEX].detach()
         mean = self.actor.output_mean[:original_batch_size]
         if mean.shape[-1] != 6:
@@ -258,14 +252,7 @@ class ExpertPPO(PPO):
         q_pred = q + qd_end * dt
         q_err = _angle_pid_error(q, q_pred, q_target, angle_integral, dt, velocity)
         hold_err = q_err
-        # Velocity command is already qd. Matching table qdd from
-        # (qd_end - qd) / dt pulled the reaching policy off the path.
-        if velocity:
-            path_err = q_err
-        else:
-            tau_cmd = torch.bmm(mass, qdd_cmd.unsqueeze(-1)).squeeze(-1) + bias
-            tau_err = (tau_cmd - tau_target).pow(2).mean(dim=-1)
-            path_err = tau_err + q_err
+        path_err = q_err
         per_env = torch.where(hold > 0.5, hold_err, path_err)
         weight = mask.sum()
         if float(weight) <= 0.0:

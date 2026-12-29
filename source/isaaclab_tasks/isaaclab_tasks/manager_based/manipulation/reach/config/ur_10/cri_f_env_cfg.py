@@ -224,8 +224,7 @@ class UR10CRIFReachEnvCfg(CRIFReachEnvCfg):
         self.commands.ee_pose = _with_spline_expert(self.commands.ee_pose, 0.0)
         # Weight 0 until expert_bc_enable. That term writes a flat lambda_on.
         # On the path the angle target is the selected sample. Late arms aim
-        # one sample ahead of the nearest pose. Table tau is
-        # the acceleration guideline. The path loss matches tau and q.
+        # one sample ahead of the nearest pose. The path loss matches q.
         # The angle loss adds a gap-trend penalty
         # and the leaked accumulation of that one-step position gap. Accel uses
         # smaller P and I weights than the velocity command.

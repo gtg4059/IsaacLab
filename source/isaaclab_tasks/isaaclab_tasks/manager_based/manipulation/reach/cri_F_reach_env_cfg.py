@@ -392,9 +392,8 @@ class CRIFCurriculumCfg:
     sample, the mask stays on until the episode resets, and each path has
     the same weight. The angle target is the selected sample, one step
     behind the next sample. When the arm is late, that angle is one
-    sample ahead of the nearest pose. On an acceleration command
-    the path loss matches ``tau`` and ``q``.
-    On a velocity command the path loss matches ``q``.
+    sample ahead of the nearest pose. On both plants the path loss
+    matches ``q``.
     The angle loss adds a gap-trend penalty and the leaked accumulation
     of that one-step position gap. The acceleration command uses
     smaller P and I weights than the velocity command. An angle
