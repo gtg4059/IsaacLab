@@ -18,9 +18,8 @@ when that pose is within ``expert_match_limit`` and closer. The angle
 target is the selected sample, one step behind the previous next-sample
 target. Table ``qd``, ``qdd``, and ``tau`` keep the next-sample index.
 When the arm is behind the schedule or off the schedule pose, the angle
-target is at most two samples ahead of the nearest pose, and those three
-targets become the catch-up velocity, acceleration, and torque toward that
-nearer angle. The mask stays on until the episode resets. Past the last
+target is at most two samples ahead of the nearest pose. Table ``qd``,
+``qdd``, and ``tau`` stay the rate guidelines. The mask stays on until the episode resets. Past the last
 command, the target is ``q_reach``, the joint angle at the end of the
 path. ``qd = 0`` only after the arm is at ``q_reach``.
 A rollback to the spawn pose selects sample 0 again.
@@ -182,7 +181,7 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
         else:
             packed = self._clock_command(active)
         mass, bias = self._arm_mass_bias()
-        packed = self._catchup_if_late(active, packed, mass, bias)
+        packed = self._catchup_if_late(active, packed)
         out[active, 12:18] = packed[0]
         out[active, 18:24] = packed[1]
         out[active, 24:30] = packed[2]
@@ -267,28 +266,17 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
         nearest_dist = dist.gather(1, nearest.unsqueeze(1)).squeeze(1)
         return nearest, nearest_dist
 
-    def _speed_limit_row(self, like: torch.Tensor) -> torch.Tensor:
-        """Per-joint speed cap for catch-up. Falls back to the command scale."""
-        limit = getattr(self, "_expert_speed_limit", None)
-        if isinstance(limit, torch.Tensor) and int(limit.numel()) == like.shape[-1]:
-            return limit.to(device=like.device, dtype=like.dtype).reshape(1, -1)
-        scale = float(self._command_scale) if float(self._command_scale) > 0.0 else 2.0
-        return torch.full_like(like, scale)
-
     def _catchup_if_late(
         self,
         active: torch.Tensor,
         packed: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
-        mass: torch.Tensor,
-        bias: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """When late, aim at most two samples ahead of the nearest pose and pack catch-up rates."""
+        """When late, aim the angle at most two samples ahead of the nearest pose."""
         q_target, qd_target, qdd_target, tau_target, mask, hold = packed
         env_ids = active.nonzero(as_tuple=False).flatten()
         path = self.path_id[env_ids]
         length = self._lengths[path]
         q_now = self.robot.data.joint_pos[env_ids][:, self._arm_ids]
-        qd_now = self.robot.data.joint_vel[env_ids][:, self._arm_ids]
         hold_on = hold > 0.5
         if bool(self.cfg.expert_closed_loop):
             # Closed-loop packing already wrote chosen+1 into spline_step.
@@ -310,16 +298,6 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
         catch_idx = torch.minimum(current_idx, torch.minimum(nearest + _CATCHUP_LEAD, length))
         q_catch = self._q[path, catch_idx]
         q_target = torch.where(use_catch.unsqueeze(-1), q_catch, q_target)
-        step_dt = float(self._step_dt)
-        limit = self._speed_limit_row(q_now)
-        qd_catch = ((q_target - q_now) / step_dt).clamp(-limit, limit)
-        qdd_catch = (qd_catch - qd_now) / step_dt
-        qdd_lim = float(self._action_scale)
-        qdd_catch = qdd_catch.clamp(-qdd_lim, qdd_lim)
-        tau_catch = torch.bmm(mass[env_ids], qdd_catch.unsqueeze(-1)).squeeze(-1) + bias[env_ids]
-        qd_target = torch.where(use_catch.unsqueeze(-1), qd_catch, qd_target)
-        qdd_target = torch.where(use_catch.unsqueeze(-1), qdd_catch, qdd_target)
-        tau_target = torch.where(use_catch.unsqueeze(-1), tau_catch, tau_target)
         hold = torch.where(hold_late, torch.zeros_like(hold), hold)
         return q_target, qd_target, qdd_target, tau_target, mask, hold
 

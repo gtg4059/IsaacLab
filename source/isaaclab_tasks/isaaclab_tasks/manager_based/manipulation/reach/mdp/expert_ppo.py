@@ -8,13 +8,13 @@
 The expert group carries the current arm state, the path targets
 ``q``, ``qd``, ``qdd``, ``tau``, a mask, a hold flag, and the
 inverse-dynamics mass and bias. On an acceleration command the path
-loss matches ``tau``, ``qd``, ``qdd``, and the joint angle ``q``. On a
-velocity command the path loss matches ``qd`` and ``q``, and when the
-packed rate is the catch-up rate it also matches catch-up ``qdd``.
-Faster path speed and an angle ahead of the target have loss 0. After
-the path the hold loss uses the joint angle at reach, ``q_reach``,
-unless catch-up is still packed. The actor and the critic do not read
-the expert group.
+loss matches table ``tau``, ``qd``, ``qdd``, and the joint angle ``q``.
+On a velocity command the path loss matches table ``qd`` and ``q``.
+When the arm is late, only the angle target moves ahead. Faster path
+speed and an angle ahead of the target have loss 0. After the path the
+hold loss uses the joint angle at reach, ``q_reach``, unless the arm is
+still short of that pose. The actor and the critic do not read the
+expert group.
 """
 
 from __future__ import annotations
@@ -234,41 +234,19 @@ class ExpertPPO(PPO):
         hold_err = q_err
         qd_err = _slow_rate_error(qd_end, qd_target)
         qdd_err = _slow_rate_error(qdd_cmd, qdd_target)
-        qd_catch = _catchup_velocity(q, q_target, dt, limit, float(command._command_scale))
-        late = (qd_target - qd_catch).abs().amax(dim=-1) <= 1.0e-3
         # Velocity command is already qd. Matching table qdd from
         # (qd_end - qd) / dt pulled the reaching policy off the path.
         if velocity:
             path_err = qd_err + q_err
-            path_err = path_err + torch.where(late, qdd_err, torch.zeros_like(qdd_err))
         else:
             tau_cmd = torch.bmm(mass, qdd_cmd.unsqueeze(-1)).squeeze(-1) + bias
-            tau_mse = (tau_cmd - tau_target).pow(2).mean(dim=-1)
-            slower = _rate_is_slow(qdd_cmd, qdd_target) | _rate_is_slow(qd_end, qd_target)
-            tau_err = torch.where(late, torch.where(slower, tau_mse, torch.zeros_like(tau_mse)), tau_mse)
+            tau_err = (tau_cmd - tau_target).pow(2).mean(dim=-1)
             path_err = tau_err + qd_err + qdd_err + q_err
         per_env = torch.where(hold > 0.5, hold_err, path_err)
         weight = mask.sum()
         if float(weight) <= 0.0:
             return per_env.sum() * 0.0
         return (per_env * mask).sum() / weight
-
-
-def _catchup_velocity(
-    q: torch.Tensor,
-    q_target: torch.Tensor,
-    dt: float,
-    limit: torch.Tensor | None,
-    scale: float,
-) -> torch.Tensor:
-    """Joint velocity that reaches ``q_target`` in one step, clipped to the speed box."""
-    qd_catch = (q_target - q) / dt
-    if isinstance(limit, torch.Tensor) and int(limit.numel()) == q.shape[-1]:
-        cap = limit.to(device=q.device, dtype=q.dtype).reshape(1, -1)
-        qd_catch = torch.maximum(torch.minimum(qd_catch, cap), -cap)
-    elif scale > 0.0:
-        qd_catch = qd_catch.clamp(-scale, scale)
-    return qd_catch
 
 
 def _behind_angle_error(q: torch.Tensor, q_pred: torch.Tensor, q_target: torch.Tensor) -> torch.Tensor:
@@ -279,13 +257,6 @@ def _behind_angle_error(q: torch.Tensor, q_pred: torch.Tensor, q_target: torch.T
     behind = (remain_n <= 1.0e-8) | (progress < remain_n)
     full = (q_pred - q_target).pow(2).mean(dim=-1)
     return torch.where(behind, full, torch.zeros_like(full))
-
-
-def _rate_is_slow(command: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-    """True when any joint is slower than ``target`` in that joint's target direction."""
-    short = (target - command) * torch.sign(target)
-    late = (target.abs() > 1.0e-8) & (short > 1.0e-8)
-    return late.any(dim=-1)
 
 
 def _slow_rate_error(command: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
