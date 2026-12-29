@@ -33,7 +33,8 @@ class UR10CRIFAccReachEnvCfg(UR10CRIFReachEnvCfg):
         # Live share stays 0 until _FILTER_ON_STEP. The table still loads
         # because expert_bc_enable carries fraction_on. On the path the angle
         # target is the selected sample. Late arms aim at most two samples
-        # ahead of the nearest pose. Table tau, qd, and qdd stay the guidelines.
+        # ahead of the nearest pose. Table tau and qdd stay the guidelines.
+        # The qd guideline is the speed after table qdd from the current qd.
         # The angle loss adds a gap-trend penalty and a leaked leftover after
         # the table-speed step. Accel uses smaller P and I weights than the
         # velocity command. Faster rates and an angle ahead of the target

@@ -8,8 +8,9 @@
 The expert group carries the current arm state, the path targets
 ``q``, ``qd``, ``qdd``, ``tau``, a mask, a hold flag, and the
 inverse-dynamics mass and bias. On an acceleration command the path
-loss matches table ``tau``, ``qd``, ``qdd``, and the joint angle ``q``.
-On a velocity command the path loss matches table ``qd`` and ``q``.
+loss matches table ``tau`` and ``qdd``, the speed after that table
+``qdd`` from the current ``qd``, and the joint angle ``q``. On a
+velocity command the path loss matches table ``qd`` and ``q``.
 When the arm is late, only the angle target moves ahead. The angle
 loss is the behind error, plus a penalty when the predicted gap does
 not shrink, plus the leaked leftover after the table-speed step. A
@@ -256,15 +257,19 @@ class ExpertPPO(PPO):
         q_pred = q + qd_end * dt
         q_err = _angle_pid_error(q, q_pred, q_target, qd_target, angle_integral, dt, velocity)
         hold_err = q_err
-        qd_err = _slow_rate_error(qd_end, qd_target)
         qdd_err = _slow_rate_error(qdd_cmd, qdd_target)
         # Velocity command is already qd. Matching table qdd from
         # (qd_end - qd) / dt pulled the reaching policy off the path.
         if velocity:
+            qd_err = _slow_rate_error(qd_end, qd_target)
             path_err = qd_err + q_err
         else:
             tau_cmd = torch.bmm(mass, qdd_cmd.unsqueeze(-1)).squeeze(-1) + bias
             tau_err = (tau_cmd - tau_target).pow(2).mean(dim=-1)
+            qd_guide = qd + qdd_target * dt
+            if isinstance(limit, torch.Tensor):
+                qd_guide = torch.maximum(torch.minimum(qd_guide, limit), -limit)
+            qd_err = _slow_rate_error(qd_end, qd_guide)
             path_err = tau_err + qd_err + qdd_err + q_err
         per_env = torch.where(hold > 0.5, hold_err, path_err)
         weight = mask.sum()
