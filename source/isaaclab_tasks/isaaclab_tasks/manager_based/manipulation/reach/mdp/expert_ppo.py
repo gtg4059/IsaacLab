@@ -9,18 +9,17 @@ The expert group carries the current arm state, the path targets
 ``q``, ``qd``, ``qdd``, ``tau``, a mask, a hold flag, and the
 inverse-dynamics mass and bias. On an acceleration command the path
 loss matches table ``tau`` and the joint angle ``q``. On a
-velocity command the path loss matches table ``qd`` and ``q``.
-When the arm is late, only the angle target moves ahead. The angle
-loss is the behind error, plus a penalty when the predicted gap does
-not shrink, plus the leaked leftover after the table-speed step. A
-command that shrinks the gap has behind error 0 even if the target is
-not reached in that step. On a velocity command, faster path speed
-has loss 0. An angle ahead of the target has loss 0. The
-acceleration command uses smaller P and I
-weights than the velocity command, so the same angle error asks for a
-smaller speed change. After the path the hold loss uses the same
-angle terms on ``q_reach``, unless the arm is still short of that
-pose. The actor and the critic do not read the expert group.
+velocity command the path loss matches the joint angle ``q``.
+When the arm is late, the angle target is one sample ahead of the
+nearest pose. The angle loss is the behind error, plus a penalty when
+the predicted gap does not shrink, plus the leaked accumulation of
+that one-step position gap. A command that shrinks the gap has behind
+error 0 even if the target is not reached in that step. An angle
+ahead of the target has loss 0. The acceleration command uses smaller
+P and I weights than the velocity command, so the same angle error
+asks for a smaller speed change. After the path the hold loss uses
+the same angle terms on ``q_reach``, unless the arm is still short of
+that pose. The actor and the critic do not read the expert group.
 """
 
 from __future__ import annotations
@@ -228,8 +227,10 @@ class ExpertPPO(PPO):
         q = expert[:, 0:6].detach()
         qd = expert[:, 6:12].detach()
         q_target = expert[:, 12:18].detach()
-        qd_target = expert[:, 18:24].detach()
-        qdd_target = expert[:, 24:30].detach()
+        # The expert vector still carries table qd and qdd. The velocity
+        # path loss does not match those rates.
+        _qd_target = expert[:, 18:24].detach()
+        _qdd_target = expert[:, 24:30].detach()
         tau_target = expert[:, 30:36].detach()
         mask = expert[:, 36].detach()
         hold = expert[:, 37].detach()
@@ -255,13 +256,12 @@ class ExpertPPO(PPO):
             qd_end = torch.maximum(torch.minimum(qd_end, limit), -limit)
             qdd_cmd = (qd_end - qd) / dt
         q_pred = q + qd_end * dt
-        q_err = _angle_pid_error(q, q_pred, q_target, qd_target, angle_integral, dt, velocity)
+        q_err = _angle_pid_error(q, q_pred, q_target, angle_integral, dt, velocity)
         hold_err = q_err
         # Velocity command is already qd. Matching table qdd from
         # (qd_end - qd) / dt pulled the reaching policy off the path.
         if velocity:
-            qd_err = _slow_rate_error(qd_end, qd_target)
-            path_err = qd_err + q_err
+            path_err = q_err
         else:
             tau_cmd = torch.bmm(mass, qdd_cmd.unsqueeze(-1)).squeeze(-1) + bias
             tau_err = (tau_cmd - tau_target).pow(2).mean(dim=-1)
@@ -277,12 +277,11 @@ def _angle_pid_error(
     q: torch.Tensor,
     q_pred: torch.Tensor,
     q_target: torch.Tensor,
-    qd_target: torch.Tensor,
     angle_integral: torch.Tensor,
     dt: float,
     velocity: bool,
 ) -> torch.Tensor:
-    """Behind-angle error, gap-trend penalty, and leaked leftover after the table step."""
+    """Behind-angle error, gap-trend penalty, and leaked one-step position accumulation."""
     if velocity:
         p_weight = _ANGLE_P_WEIGHT_VEL
         d_weight = _ANGLE_D_WEIGHT_VEL
@@ -293,15 +292,13 @@ def _angle_pid_error(
         i_weight = _ANGLE_I_WEIGHT_ACC
     gap = torch.linalg.norm(q_target - q, dim=-1)
     gap_pred = torch.linalg.norm(q_target - q_pred, dim=-1)
-    gap_table = torch.linalg.norm(q_target - (q + qd_target * dt), dim=-1)
     shrinking = gap_pred + 1.0e-6 < gap
     behind = _behind_angle_error(q, q_pred, q_target)
-    # A shrinking gap is enough for this step. The integral still sees leftover
-    # past the table-speed step, so I does not ask to close the whole gap now.
+    # A shrinking gap is enough for this step. The integral still grows with
+    # the remaining one-step gap, so a late arm pays more the longer it stays short.
     p_err = torch.where(shrinking, torch.zeros_like(behind), behind)
     d_err = (gap_pred - gap).clamp(min=0.0).pow(2)
-    leftover = (gap_pred - gap_table).clamp(min=0.0)
-    integral_pred = (ANGLE_I_LEAK * angle_integral + leftover * dt).clamp(max=ANGLE_I_MAX)
+    integral_pred = (ANGLE_I_LEAK * angle_integral + gap_pred * dt).clamp(max=ANGLE_I_MAX)
     i_err = integral_pred.pow(2)
     return p_weight * p_err + d_weight * d_err + i_weight * i_err
 
@@ -314,10 +311,3 @@ def _behind_angle_error(q: torch.Tensor, q_pred: torch.Tensor, q_target: torch.T
     behind = (remain_n <= 1.0e-8) | (progress < remain_n)
     full = (q_pred - q_target).pow(2).mean(dim=-1)
     return torch.where(behind, full, torch.zeros_like(full))
-
-
-def _slow_rate_error(command: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-    """Mean squared joint-rate deficit. A joint at or above its target rate has error 0."""
-    short = (target - command) * torch.sign(target)
-    short = torch.where(target.abs() > 1.0e-8, short.clamp(min=0.0), torch.zeros_like(short))
-    return short.pow(2).mean(dim=-1)

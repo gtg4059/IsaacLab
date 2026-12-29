@@ -32,12 +32,12 @@ class UR10CRIFAccReachEnvCfg(UR10CRIFReachEnvCfg):
         self.actions.arm_action.commit_pose = False
         # Live share stays 0 until _FILTER_ON_STEP. The table still loads
         # because expert_bc_enable carries fraction_on. On the path the angle
-        # target is the selected sample. Late arms aim at most two samples
-        # ahead of the nearest pose. Table tau is the acceleration guideline.
+        # target is the selected sample. Late arms aim one sample ahead of
+        # the nearest pose. Table tau is the acceleration guideline.
         # The path loss matches tau and q.
-        # The angle loss adds a gap-trend penalty and a leaked leftover after
-        # the table-speed step. Accel uses smaller P and I weights than the
-        # velocity command. An angle ahead of the target
+        # The angle loss adds a gap-trend penalty and the leaked accumulation
+        # of that one-step position gap. Accel uses smaller P and I weights
+        # than the velocity command. An angle ahead of the target
         # has loss 0. After the path the loss holds q_reach.
         self.commands.ee_pose.expert_fraction = 0.0
 

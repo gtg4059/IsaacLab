@@ -9,12 +9,11 @@ The parent scene is the CRI-F UR10 reach. This plant writes the sent velocity
 onto a stiffness-0, damping-1e25 drive. ``run_cri_filter`` certifies
 ``q + qd_cmd * dt`` at that velocity. The short-spline expert uses the same
 start and goal as the torque plant. On the path the behavior-cloning angle
-target is the selected sample, one step behind the next sample. Table
-velocity stays on the next sample. When the arm is late, the angle target
-is at most two samples ahead of the nearest pose. Table velocity stays
-the rate guideline. The angle loss adds a gap-trend penalty and a
-leaked leftover after the table-speed step. Faster speed and an angle
-ahead of the target have loss 0. After the path the loss holds ``q_reach``.
+target is the selected sample, one step behind the next sample. When the
+arm is late, the angle target is one sample ahead of the nearest pose.
+The path loss matches ``q``. The angle loss adds a gap-trend penalty and
+the leaked accumulation of that one-step position gap. An angle ahead of
+the target has loss 0. After the path the loss holds ``q_reach``.
 """
 
 from isaaclab.utils import configclass
@@ -55,11 +54,11 @@ class UR10CRIFVelReachEnvCfg(UR10CRIFReachEnvCfg):
         self.actions.arm_action.joint_effort_limit = effort_limit
         # Live share stays 0 until _FILTER_ON_STEP. The table still loads
         # because expert_bc_enable carries fraction_on. On the path the angle
-        # target is the selected sample. Late arms aim at most two samples
-        # ahead of the nearest pose. Table qd stays the rate guideline.
-        # The angle loss adds a gap-trend penalty and a leaked leftover
-        # after the table-speed step. Faster speed and an angle ahead of
-        # the target have loss 0. After the path the loss holds q_reach.
+        # target is the selected sample. Late arms aim one sample ahead of
+        # the nearest pose. The path loss matches q. The angle loss adds a
+        # gap-trend penalty and the leaked accumulation of that one-step
+        # position gap. An angle ahead of the target has loss 0. After the
+        # path the loss holds q_reach.
         self.commands.ee_pose.expert_fraction = 0.0
 
 

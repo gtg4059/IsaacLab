@@ -9,8 +9,8 @@ A fraction of the resets that draw a new target spawn the arm at a spline
 start and set the target to that spline's end pose. Timeout and OVF keep
 the target and put the arm back at that start. The expert observation
 carries the current state, the path targets, the inverse-dynamics mass
-and bias, a mask, a hold flag, and the leaked leftover after the
-table-speed step. The actor does not read that group.
+and bias, a mask, a hold flag, and the leaked accumulation of the
+one-step position gap. The actor does not read that group.
 
 Until ``expert_closed_loop`` is set, the command is the sample at the
 wall-clock step. After that, each control step takes the next sample. A
@@ -19,8 +19,7 @@ when that pose is within ``expert_match_limit`` and closer. The angle
 target is the selected sample, one step behind the previous next-sample
 target. Table ``qd``, ``qdd``, and ``tau`` keep the next-sample index.
 When the arm is behind the schedule or off the schedule pose, the angle
-target is at most two samples ahead of the nearest pose. Table ``qd``,
-``qdd``, and ``tau`` stay the rate guidelines. The mask stays on until the episode resets. Past the last
+target is one sample ahead of the nearest pose. The mask stays on until the episode resets. Past the last
 command, the target is ``q_reach``, the joint angle at the end of the
 path. ``qd = 0`` only after the arm is at ``q_reach``.
 A rollback to the spawn pose selects sample 0 again.
@@ -30,7 +29,7 @@ the behavior-cloning average.
 The expert vector is current ``q``, current ``qd``, target ``q``, target
 ``qd``, target ``qdd``, target ``tau``, the mask, a hold flag, the
 joint-block mass matrix, the Coriolis-plus-gravity bias, and the leaked
-leftover after the table-speed step.
+accumulation of the one-step position gap.
 """
 
 from __future__ import annotations
@@ -64,9 +63,9 @@ EXPERT_HOLD_INDEX = 37
 EXPERT_MASS_INDEX = 38
 EXPERT_BIAS_INDEX = 74
 EXPERT_INTEGRAL_INDEX = 80
-# Late catch-up aims at most this many pose samples ahead of the nearest pose.
-_CATCHUP_LEAD = 2
-# Leaked leftover after the table-speed step. Reset and OVF rewind clear it.
+# Late catch-up aims this many pose samples ahead of the nearest pose.
+_CATCHUP_LEAD = 1
+# Leaked accumulation of the one-step position gap. Reset and OVF rewind clear it.
 ANGLE_I_LEAK = 0.95
 ANGLE_I_MAX = 2.0
 
@@ -201,14 +200,10 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
         out[active, EXPERT_BIAS_INDEX:EXPERT_INTEGRAL_INDEX] = bias[active]
         out[:, EXPERT_INTEGRAL_INDEX] = self.angle_integral
         q_now = out[:, 0:6]
-        qd_now = out[:, 6:12]
         q_target = out[:, 12:18]
-        qd_target = out[:, 18:24]
         dt = float(self._step_dt)
-        gap_vel = torch.linalg.norm(q_target - (q_now + qd_now * dt), dim=-1)
-        gap_table = torch.linalg.norm(q_target - (q_now + qd_target * dt), dim=-1)
-        leftover = (gap_vel - gap_table).clamp(min=0.0)
-        leaked = ANGLE_I_LEAK * self.angle_integral + leftover * dt
+        gap = torch.linalg.norm(q_target - q_now, dim=-1)
+        leaked = ANGLE_I_LEAK * self.angle_integral + gap * dt
         self.angle_integral = torch.where(active, leaked.clamp(max=ANGLE_I_MAX), torch.zeros_like(leaked))
         return out
 
@@ -291,7 +286,7 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
         active: torch.Tensor,
         packed: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """When late, aim the angle at most two samples ahead of the nearest pose."""
+        """When late, aim the angle one sample ahead of the nearest pose."""
         q_target, qd_target, qdd_target, tau_target, mask, hold = packed
         env_ids = active.nonzero(as_tuple=False).flatten()
         path = self.path_id[env_ids]
