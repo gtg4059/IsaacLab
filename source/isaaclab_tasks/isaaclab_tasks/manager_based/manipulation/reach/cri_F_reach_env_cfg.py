@@ -82,8 +82,8 @@ import isaaclab_tasks.manager_based.manipulation.reach.mdp as mdp
 _ONE_SHOT_UNTIL = 48 * 4000
 # The filter and the tracking penalties switch together.
 _FILTER_ON_STEP = 48 * 8000
-# Expert share and BC weight stay 0 until this step, then fraction_on and lambda_on.
-# The same step turns on the time-aligned expert command and the path weight.
+# Expert share and BC weight start at fraction_start and lambda_start.
+# At this step they become fraction_on and lambda_on.
 _EXPERT_BC_ON_STEP = 48 * 8000
 # After the flat lambda_on, the floor becomes 0. The cap stays.
 # _EXPERT_BC_RELEASE_STEP = 48 * 24000
@@ -385,10 +385,10 @@ class CRIFCurriculumCfg:
     redrawn inside the episode. At ``_FILTER_ON_STEP`` the pose-tracking
     penalties go to 0. ``action_rate`` goes to 0, and a 10% step pays −2
     once the filter is on. ``ovf_rewind_bonus`` is −0.02, then −1.
-    ``is_alive`` is 0, then −2, then −6. Until ``_FILTER_ON_STEP`` the
-    expert share and loss weight stay 0, so resets are ordinary reaches.
-    From that step ``expert_fraction`` is ``fraction_on`` and the loss
-    weight is ``lambda_on``. The expert command follows the c-spline
+    ``is_alive`` is 0, then −2, then −6. From the first step the expert
+    share is ``fraction_start`` and the loss weight is ``lambda_start``.
+    At ``_FILTER_ON_STEP`` ``expert_fraction`` is ``fraction_on`` and the
+    loss weight is ``lambda_on``. The expert command follows the c-spline
     sample, the mask stays on until the episode resets, and each path has
     the same weight. The angle target is one sample ahead of the floor
     sample. A late arm keeps that same floor-plus-one angle. On both
@@ -411,8 +411,8 @@ class CRIFCurriculumCfg:
                 "first_step": _ONE_SHOT_UNTIL,
                 "second_step": _FILTER_ON_STEP,
                 "initial_weight": -0.02,
-                "mid_weight": -1.0,
-                "final_weight": -1.0,
+                "mid_weight": -0.2,
+                "final_weight": -0.2,
             },
         },
     )
@@ -493,15 +493,18 @@ class CRIFCurriculumCfg:
             },
         },
     )
-    # Share and weight 0 until the filter step, then ``fraction_on`` and
-    # ``lambda_on``. The same step follows the next c-spline sample on every
-    # control step. Listed before the release so a later step can drop the
-    # floor after this term writes the weight.
+    # Share and weight start at ``fraction_start`` and ``lambda_start``.
+    # At the filter step they become ``fraction_on`` and ``lambda_on``.
+    # A live share follows the next c-spline sample on every control step.
+    # Listed before the release so a later step can drop the floor after
+    # this term writes the weight.
     expert_bc_enable = CurrTerm(
         func=mdp.expert_bc_enable_curriculum,
         params={
             "switch_step": _FILTER_ON_STEP,
             "command_name": "ee_pose",
+            "lambda_start": 0.2,
+            "fraction_start": 0.2,
             "lambda_on": 0.8,
             "fraction_on": 0.8,
         },

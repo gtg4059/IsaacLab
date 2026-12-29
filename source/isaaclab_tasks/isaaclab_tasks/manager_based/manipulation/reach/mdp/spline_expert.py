@@ -477,13 +477,16 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
         self._goals_ready = True
 
     def _curriculum_fraction_on(self) -> float:
-        """Share the BC curriculum will write at its switch. 0 when that term is absent."""
+        """Largest share the BC curriculum will write. 0 when that term is absent."""
         curriculum = getattr(getattr(self._env, "cfg", None), "curriculum", None)
         term = getattr(curriculum, "expert_bc_enable", None) if curriculum is not None else None
         params = getattr(term, "params", None) if term is not None else None
         if not isinstance(params, dict):
             return 0.0
-        return float(params.get("fraction_on", 0.0))
+        return max(
+            float(params.get("fraction_start", 0.0)),
+            float(params.get("fraction_on", 0.0)),
+        )
 
     def _check_scale(self) -> None:
         if self._scale_checked:

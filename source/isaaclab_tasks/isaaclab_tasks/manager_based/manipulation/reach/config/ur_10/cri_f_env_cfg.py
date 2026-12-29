@@ -219,10 +219,11 @@ class UR10CRIFReachEnvCfg(CRIFReachEnvCfg):
             mode="startup",
             params={"asset_cfg": SceneEntityCfg("robot"), "limit_rad": position_stop},
         )
-        # Live share stays 0 until _FILTER_ON_STEP. The table still loads
-        # because expert_bc_enable carries fraction_on.
-        self.commands.ee_pose = _with_spline_expert(self.commands.ee_pose, 0.0)
-        # Weight 0 until expert_bc_enable. That term writes a flat lambda_on.
+        # Live share starts at fraction_start. The table also loads from
+        # fraction_on on expert_bc_enable.
+        self.commands.ee_pose = _with_spline_expert(self.commands.ee_pose, 0.2)
+        # Weight starts at lambda_start. expert_bc_enable writes a flat
+        # lambda_start, then lambda_on at _FILTER_ON_STEP.
         # On the path the angle target is one sample ahead of the floor
         # sample. A late arm keeps that same floor-plus-one angle. The path loss matches q.
         # The angle loss keeps the remaining predicted angle error, adds a
@@ -230,8 +231,10 @@ class UR10CRIFReachEnvCfg(CRIFReachEnvCfg):
         # one-step position gap. Accel uses smaller P and I weights than
         # the velocity command.
         # After the path the loss holds q_reach.
-        self.commands.ee_pose.expert_lambda_max = 0.0
-        self.commands.ee_pose.expert_lambda_min = 0.0
+        self.commands.ee_pose.expert_lambda_max = 0.2
+        self.commands.ee_pose.expert_lambda_min = 0.2
+        self.commands.ee_pose.expert_closed_loop = True
+        self.commands.ee_pose.expert_path_balance = True
 
 
 @configclass

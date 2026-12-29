@@ -509,24 +509,28 @@ def hold_steps_by_step(
 
 
 class expert_bc_enable_curriculum(ManagerTermBase):
-    """Hold the expert off until ``switch_step``, then a flat weight and path share.
+    """Start at a flat start weight and share, then raise both at ``switch_step``.
 
-    Before the step, ``expert_lambda_min`` and ``expert_lambda_max`` are 0 and
-    ``expert_fraction`` is 0, so resets stay ordinary reaches. At the step and
-    after, both lambdas are ``lambda_on`` and the share is ``fraction_on``.
-    The reach-time schedule cannot move the weight.
-    ``expert_bc_release_curriculum`` is the later term in the same pass: it
-    may set the floor back to 0 after this write. A resumed run applies the
-    same step through ``common_step_counter``. The spline table still loads
-    at command init from ``fraction_on``, while the live share stays 0.
+    Before the step, ``expert_lambda_min`` and ``expert_lambda_max`` are
+    ``lambda_start`` and ``expert_fraction`` is ``fraction_start``. At the
+    step and after, both lambdas are ``lambda_on`` and the share is
+    ``fraction_on``. A live share follows the next c-spline sample and
+    balances the path weight. The reach-time schedule cannot move the
+    weight. ``expert_bc_release_curriculum`` is the later term in the same
+    pass: it may set the floor back to 0 after this write. A resumed run
+    applies the same step through ``common_step_counter``. The spline table
+    loads at command init from ``fraction_start`` or ``fraction_on``.
     """
 
     def __init__(self, cfg: CurriculumTermCfg, env: ManagerBasedRLEnv):
         super().__init__(cfg, env)
         self._switch_step = int(cfg.params["switch_step"])
         self._command_name = str(cfg.params.get("command_name", "ee_pose"))
+        self._lambda_start = float(cfg.params.get("lambda_start", 0.0))
+        self._fraction_start = float(cfg.params.get("fraction_start", 0.0))
         self._lambda_on = float(cfg.params.get("lambda_on", 0.5))
         self._fraction_on = float(cfg.params.get("fraction_on", 0.7))
+        self._announced_start = False
         self._announced = False
 
     def _spline_command(self):
@@ -535,31 +539,39 @@ class expert_bc_enable_curriculum(ManagerTermBase):
             return None
         return command
 
+    def _write_expert(self, command, weight: float, fraction: float) -> None:
+        command.cfg.expert_lambda_min = weight
+        command.cfg.expert_lambda_max = weight
+        command.cfg.expert_fraction = fraction
+        live = fraction > 0.0 or weight > 0.0
+        command.cfg.expert_closed_loop = live
+        command.cfg.expert_path_balance = live
+
     def __call__(
         self,
         env: ManagerBasedRLEnv,
         env_ids: Sequence[int],
         switch_step: int,
         command_name: str = "ee_pose",
+        lambda_start: float = 0.0,
+        fraction_start: float = 0.0,
         lambda_on: float = 0.5,
         fraction_on: float = 0.7,
     ) -> float:
-        del switch_step, command_name, lambda_on, fraction_on
+        del switch_step, command_name, lambda_start, fraction_start, lambda_on, fraction_on
         command = self._spline_command()
         if command is None:
             return 0.0
         if int(env.common_step_counter) < self._switch_step:
-            command.cfg.expert_lambda_min = 0.0
-            command.cfg.expert_lambda_max = 0.0
-            command.cfg.expert_fraction = 0.0
-            command.cfg.expert_closed_loop = False
-            command.cfg.expert_path_balance = False
-            return 0.0
-        command.cfg.expert_lambda_min = self._lambda_on
-        command.cfg.expert_lambda_max = self._lambda_on
-        command.cfg.expert_fraction = self._fraction_on
-        command.cfg.expert_closed_loop = True
-        command.cfg.expert_path_balance = True
+            self._write_expert(command, self._lambda_start, self._fraction_start)
+            if not self._announced_start:
+                print(
+                    f"[INFO] Expert BC starts at weight {self._lambda_start}, "
+                    f"fraction {self._fraction_start}."
+                )
+                self._announced_start = True
+            return self._lambda_start
+        self._write_expert(command, self._lambda_on, self._fraction_on)
         if not self._announced:
             print(
                 f"[INFO] Expert BC on from step {self._switch_step} "

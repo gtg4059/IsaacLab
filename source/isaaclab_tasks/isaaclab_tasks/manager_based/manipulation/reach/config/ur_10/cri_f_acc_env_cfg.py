@@ -30,8 +30,8 @@ class UR10CRIFAccReachEnvCfg(UR10CRIFReachEnvCfg):
         super().__post_init__()
         self.actions.arm_action.match_dll_velocity = False
         self.actions.arm_action.commit_pose = False
-        # Live share stays 0 until _FILTER_ON_STEP. The table still loads
-        # because expert_bc_enable carries fraction_on. On the path the angle
+        # Live share starts at fraction_start. The table also loads from
+        # fraction_on on expert_bc_enable. On the path the angle
         # target is one sample ahead of the floor sample. A late arm keeps
         # that same floor-plus-one angle. The path loss matches q.
         # The angle loss keeps the remaining predicted angle error, adds a
@@ -39,7 +39,7 @@ class UR10CRIFAccReachEnvCfg(UR10CRIFReachEnvCfg):
         # one-step position gap. Accel uses smaller P and I weights
         # than the velocity command. An angle ahead of the target
         # has loss 0. After the path the loss holds q_reach.
-        self.commands.ee_pose.expert_fraction = 0.0
+        self.commands.ee_pose.expert_fraction = 0.2
 
 
 @configclass
