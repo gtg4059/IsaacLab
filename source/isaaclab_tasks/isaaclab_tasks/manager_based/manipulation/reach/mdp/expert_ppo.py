@@ -10,11 +10,14 @@ The expert group carries the current arm state, the path targets
 inverse-dynamics mass and bias. On an acceleration command the path
 loss matches table ``tau``, ``qd``, ``qdd``, and the joint angle ``q``.
 On a velocity command the path loss matches table ``qd`` and ``q``.
-When the arm is late, only the angle target moves ahead. Faster path
-speed and an angle ahead of the target have loss 0. After the path the
-hold loss uses the joint angle at reach, ``q_reach``, unless the arm is
-still short of that pose. The actor and the critic do not read the
-expert group.
+When the arm is late, only the angle target moves ahead. The angle
+loss is the behind error, plus a penalty when the predicted gap does
+not shrink, plus the leaked angle-error integral. A command that
+shrinks the gap has behind error 0 even if the target is not reached
+in that step. Faster path speed and an angle ahead of the target have
+loss 0. After the path the hold loss uses the same angle terms on
+``q_reach``, unless the arm is still short of that pose. The actor and
+the critic do not read the expert group.
 """
 
 from __future__ import annotations
@@ -23,6 +26,17 @@ import torch
 import torch.nn as nn
 
 from rsl_rl.algorithms.ppo import PPO
+
+from isaaclab_tasks.manager_based.manipulation.reach.mdp.spline_expert import (
+    ANGLE_I_LEAK,
+    ANGLE_I_MAX,
+    EXPERT_INTEGRAL_INDEX,
+    EXPERT_OBS_WIDTH,
+)
+
+# Angle trend and integral weights on top of the behind-angle error.
+_ANGLE_D_WEIGHT = 1.0
+_ANGLE_I_WEIGHT = 0.1
 
 
 class ExpertPPO(PPO):
@@ -199,8 +213,10 @@ class ExpertPPO(PPO):
         if expert is None or command is None:
             return self.actor.output_mean.sum() * 0.0
         expert = expert[:original_batch_size]
-        if expert.shape[-1] != 80:
-            raise RuntimeError(f"Expert observation width is {expert.shape[-1]}, expected 80.")
+        if expert.shape[-1] != EXPERT_OBS_WIDTH:
+            raise RuntimeError(
+                f"Expert observation width is {expert.shape[-1]}, expected {EXPERT_OBS_WIDTH}."
+            )
         q = expert[:, 0:6].detach()
         qd = expert[:, 6:12].detach()
         q_target = expert[:, 12:18].detach()
@@ -211,6 +227,7 @@ class ExpertPPO(PPO):
         hold = expert[:, 37].detach()
         mass = expert[:, 38:74].detach().reshape(-1, 6, 6)
         bias = expert[:, 74:80].detach()
+        angle_integral = expert[:, EXPERT_INTEGRAL_INDEX].detach()
         mean = self.actor.output_mean[:original_batch_size]
         if mean.shape[-1] != 6:
             raise RuntimeError(f"Actor mean width is {mean.shape[-1]}, expected 6.")
@@ -230,7 +247,7 @@ class ExpertPPO(PPO):
             qd_end = torch.maximum(torch.minimum(qd_end, limit), -limit)
             qdd_cmd = (qd_end - qd) / dt
         q_pred = q + qd_end * dt
-        q_err = _behind_angle_error(q, q_pred, q_target)
+        q_err = _angle_pid_error(q, q_pred, q_target, angle_integral, dt)
         hold_err = q_err
         qd_err = _slow_rate_error(qd_end, qd_target)
         qdd_err = _slow_rate_error(qdd_cmd, qdd_target)
@@ -247,6 +264,26 @@ class ExpertPPO(PPO):
         if float(weight) <= 0.0:
             return per_env.sum() * 0.0
         return (per_env * mask).sum() / weight
+
+
+def _angle_pid_error(
+    q: torch.Tensor,
+    q_pred: torch.Tensor,
+    q_target: torch.Tensor,
+    angle_integral: torch.Tensor,
+    dt: float,
+) -> torch.Tensor:
+    """Behind-angle error, gap-trend penalty, and leaked integral of the predicted gap."""
+    gap = torch.linalg.norm(q_target - q, dim=-1)
+    gap_pred = torch.linalg.norm(q_target - q_pred, dim=-1)
+    shrinking = gap_pred + 1.0e-6 < gap
+    behind = _behind_angle_error(q, q_pred, q_target)
+    # A shrinking gap is enough for this step. The integral still sees the leftover.
+    p_err = torch.where(shrinking, torch.zeros_like(behind), behind)
+    d_err = (gap_pred - gap).clamp(min=0.0).pow(2)
+    integral_pred = (ANGLE_I_LEAK * angle_integral + gap_pred * dt).clamp(max=ANGLE_I_MAX)
+    i_err = integral_pred.pow(2)
+    return p_err + _ANGLE_D_WEIGHT * d_err + _ANGLE_I_WEIGHT * i_err
 
 
 def _behind_angle_error(q: torch.Tensor, q_pred: torch.Tensor, q_target: torch.Tensor) -> torch.Tensor:

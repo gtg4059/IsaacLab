@@ -34,6 +34,7 @@ class UR10CRIFAccReachEnvCfg(UR10CRIFReachEnvCfg):
         # because expert_bc_enable carries fraction_on. On the path the angle
         # target is the selected sample. Late arms aim at most two samples
         # ahead of the nearest pose. Table tau, qd, and qdd stay the guidelines.
+        # The angle loss adds a gap-trend penalty and a leaked integral.
         # Faster rates and an angle ahead of the target have loss 0.
         # After the path the loss holds q_reach.
         self.commands.ee_pose.expert_fraction = 0.0

@@ -202,7 +202,7 @@ class CRIFObservationsCfg:
 
     @configclass
     class ExpertCfg(ObsGroup):
-        """Current state, spline targets, inverse dynamics, mask, and hold. The actor does not read this group."""
+        """Current state, spline targets, inverse dynamics, mask, hold, and angle integral. The actor does not read this group."""
 
         target = ObsTerm(func=mdp.spline_expert_target, params={"command_name": "ee_pose"})
 
@@ -395,8 +395,10 @@ class CRIFCurriculumCfg:
     two samples ahead of the nearest pose. Table ``qd``, ``qdd``, and
     ``tau`` stay the rate guidelines. On an acceleration command
     the path loss matches ``tau``, ``qd``, ``qdd``, and ``q``. On a velocity command
-    the path loss matches ``qd`` and ``q``. Faster rates and an angle
-    ahead of the target have loss 0. After the path the loss holds ``q_reach``.
+    the path loss matches ``qd`` and ``q``. The angle loss adds a
+    gap-trend penalty and a leaked angle-error integral. Faster rates
+    and an angle ahead of the target have loss 0. After the path the
+    loss holds ``q_reach``.
     """
 
     # −0.02 until iteration 4000, then −1.

@@ -9,7 +9,8 @@ A fraction of the resets that draw a new target spawn the arm at a spline
 start and set the target to that spline's end pose. Timeout and OVF keep
 the target and put the arm back at that start. The expert observation
 carries the current state, the path targets, the inverse-dynamics mass
-and bias, a mask, and a hold flag. The actor does not read that group.
+and bias, a mask, a hold flag, and the leaked angle-error integral.
+The actor does not read that group.
 
 Until ``expert_closed_loop`` is set, the command is the sample at the
 wall-clock step. After that, each control step takes the next sample. A
@@ -28,7 +29,8 @@ the behavior-cloning average.
 
 The expert vector is current ``q``, current ``qd``, target ``q``, target
 ``qd``, target ``qdd``, target ``tau``, the mask, a hold flag, the
-joint-block mass matrix, and the Coriolis-plus-gravity bias.
+joint-block mass matrix, the Coriolis-plus-gravity bias, and the leaked
+angle-error integral.
 """
 
 from __future__ import annotations
@@ -56,13 +58,17 @@ _ARM_JOINTS = (
     "wrist_2_joint",
     "wrist_3_joint",
 )
-EXPERT_OBS_WIDTH = 80
+EXPERT_OBS_WIDTH = 81
 EXPERT_MASK_INDEX = 36
 EXPERT_HOLD_INDEX = 37
 EXPERT_MASS_INDEX = 38
 EXPERT_BIAS_INDEX = 74
+EXPERT_INTEGRAL_INDEX = 80
 # Late catch-up aims at most this many pose samples ahead of the nearest pose.
 _CATCHUP_LEAD = 2
+# Leaked integral of angle L2. Reset and OVF rewind clear it.
+ANGLE_I_LEAK = 0.95
+ANGLE_I_MAX = 2.0
 
 
 class SplineExpertPoseCommand(UniformPoseTrigCommand):
@@ -116,6 +122,7 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
         self._arm_ids = torch.tensor(joint_ids, device=device, dtype=torch.long)
         self.path_id = torch.full((self.num_envs,), -1, device=device, dtype=torch.long)
         self.spline_step = torch.zeros(self.num_envs, device=device, dtype=torch.long)
+        self.angle_integral = torch.zeros(self.num_envs, device=device)
         window = int(cfg.expert_window)
         self._ratios = torch.zeros(window, device=device)
         self._ratio_n = 0
@@ -140,6 +147,7 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
         if keep is not None and bool(keep.any()):
             self._restore_kept(env_ids_t[keep])
         self.spline_step[env_ids_t] = 0
+        self.angle_integral[env_ids_t] = 0.0
         self._env.sim.forward()
         self.robot.update(self._env.physics_dt)
         extras["expert_lambda"] = self.lambda_value
@@ -165,7 +173,7 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
         self.spline_step[active] += 1
 
     def pack_expert_obs(self) -> torch.Tensor:
-        """Current state, path targets, inverse dynamics, mask, and hold. Shape ``(num_envs, 80)``."""
+        """Current state, path targets, inverse dynamics, mask, hold, and angle integral. Shape ``(num_envs, 81)``."""
         out = torch.zeros(self.num_envs, EXPERT_OBS_WIDTH, device=self.device)
         if self._actions is None:
             return out
@@ -175,6 +183,7 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
         out[:, 6:12] = self.robot.data.joint_vel[:, arm]
         active = self.path_id >= 0
         if not bool(active.any()):
+            self.angle_integral.zero_()
             return out
         if bool(self.cfg.expert_closed_loop):
             packed = self._closed_loop_command(active)
@@ -189,7 +198,13 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
         out[active, EXPERT_MASK_INDEX] = packed[4]
         out[active, EXPERT_HOLD_INDEX] = packed[5]
         out[active, EXPERT_MASS_INDEX:EXPERT_BIAS_INDEX] = mass[active].reshape(int(active.sum()), 36)
-        out[active, EXPERT_BIAS_INDEX:EXPERT_OBS_WIDTH] = bias[active]
+        out[active, EXPERT_BIAS_INDEX:EXPERT_INTEGRAL_INDEX] = bias[active]
+        out[:, EXPERT_INTEGRAL_INDEX] = self.angle_integral
+        q_now = out[:, 0:6]
+        q_target = out[:, 12:18]
+        gap = torch.linalg.norm(q_target - q_now, dim=-1)
+        leaked = ANGLE_I_LEAK * self.angle_integral + gap * float(self._step_dt)
+        self.angle_integral = torch.where(active, leaked.clamp(max=ANGLE_I_MAX), torch.zeros_like(leaked))
         return out
 
     def _arm_mass_bias(self) -> tuple[torch.Tensor, torch.Tensor]:
@@ -306,6 +321,7 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
         if self._actions is None or env_ids.numel() == 0:
             return
         self.spline_step[env_ids] = 0
+        self.angle_integral[env_ids] = 0.0
 
     def _closed_loop_command(
         self, active: torch.Tensor
@@ -405,6 +421,7 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
             return
         self.path_id[env_ids] = -1
         self.spline_step[env_ids] = 0
+        self.angle_integral[env_ids] = 0.0
         pick = torch.rand(env_ids.numel(), device=self.device) < float(self.cfg.expert_fraction)
         chosen = env_ids[pick]
         if chosen.numel() == 0:
@@ -424,6 +441,7 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
             return
         kept = index[active]
         self._write_arm(chosen, self._q0[kept], self._qd0[kept], store_spawn=True)
+        self.angle_integral[chosen] = 0.0
 
     def _write_arm(self, env_ids: torch.Tensor, position: torch.Tensor, velocity: torch.Tensor, store_spawn: bool) -> None:
         asset = self.robot
@@ -537,7 +555,7 @@ def select_time_aligned_sample(
 
 
 def spline_expert_target(env: ManagerBasedEnv, command_name: str = "ee_pose") -> torch.Tensor:
-    """Expert state, path targets, inverse dynamics, mask, and hold. Zeros when this command has no spline table."""
+    """Expert state, path targets, inverse dynamics, mask, hold, and angle integral. Zeros when this command has no spline table."""
     term = env.command_manager.get_term(command_name)
     pack = getattr(term, "pack_expert_obs", None)
     if pack is None:
