@@ -85,8 +85,9 @@ _FILTER_ON_STEP = 48 * 8000
 # Expert share and BC weight start at fraction_start and lambda_start.
 # At this step they become fraction_on and lambda_on.
 _EXPERT_BC_ON_STEP = 48 * 8000
-# Rollback stays at 1.6 until this step, then 1.2.
+# Rollback stays at 1.6 until this step, then cools linearly to 1.2.
 _OVF_THRESHOLD_STEP = 48 * 16000
+_OVF_THRESHOLD_RAMP_STEPS = 48 * 2000
 # After the flat lambda_on, the floor becomes 0. The cap stays.
 # _EXPERT_BC_RELEASE_STEP = 48 * 24000
 
@@ -321,7 +322,7 @@ class CRIFTerminationsCfg:
         time_out=False,
     )
     # Not an episode end. rewind_on_cri reads this threshold.
-    # 1.6 until _OVF_THRESHOLD_STEP, then 1.2.
+    # 1.6 until _OVF_THRESHOLD_STEP, then linear to 1.2 over _OVF_THRESHOLD_RAMP_STEPS.
     OVF = DoneTerm(
         func=mdp.cri_boundary_continue,
         params={"threshold": 1.6},
@@ -389,7 +390,8 @@ class CRIFCurriculumCfg:
     penalties go to 0. ``action_rate`` goes to 0, and a 10% step pays −2
     once the filter is on. ``ovf_rewind_bonus`` is −0.02, then −1.
     ``is_alive`` is 0, then −2, then −6. ``terminations.OVF`` is 1.6 until
-    ``_OVF_THRESHOLD_STEP``, then 1.2. From the first step the expert
+    ``_OVF_THRESHOLD_STEP``, then linear to 1.2 over
+    ``_OVF_THRESHOLD_RAMP_STEPS``. From the first step the expert
     share is ``fraction_start`` and the loss weight is ``lambda_start``.
     At ``_FILTER_ON_STEP`` ``expert_fraction`` is ``fraction_on`` and the
     loss weight is ``lambda_on``. The expert command follows the c-spline
@@ -513,16 +515,18 @@ class CRIFCurriculumCfg:
             "fraction_on": 0.8,
         },
     )
-    # 1.6 until iteration 16000, then 1.2. rewind_on_cri reads this line.
+    # 1.6 until iteration 16000, then linear to 1.2 by iteration 24000.
+    # rewind_on_cri reads this line.
     ovf_threshold = CurrTerm(
         func=mdp.modify_term_cfg,
         params={
             "address": "terminations.OVF.params.threshold",
-            "modify_fn": mdp.reward_weight_step_by_step,
+            "modify_fn": mdp.linear_interpolate_by_step,
             "modify_params": {
-                "switch_step": _OVF_THRESHOLD_STEP,
-                "initial_weight": 1.6,
-                "final_weight": 1.2,
+                "start_step": _OVF_THRESHOLD_STEP,
+                "num_steps": _OVF_THRESHOLD_RAMP_STEPS,
+                "initial_value": 1.6,
+                "final_value": 1.2,
             },
         },
     )
