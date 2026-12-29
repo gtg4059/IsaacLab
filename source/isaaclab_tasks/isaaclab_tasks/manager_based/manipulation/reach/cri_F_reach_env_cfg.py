@@ -390,9 +390,9 @@ class CRIFCurriculumCfg:
     From that step ``expert_fraction`` is ``fraction_on`` and the loss
     weight is ``lambda_on``. The expert command follows the c-spline
     sample, the mask stays on until the episode resets, and each path has
-    the same weight. The angle target is the selected sample, one step
-    behind the next sample. When the arm is late, that angle is one
-    sample ahead of the nearest pose. On both plants the path loss
+    the same weight. The angle target is one sample ahead of the floor
+    sample. A late arm keeps that same floor-plus-one angle. On both
+    plants the path loss
     matches ``q``.
     The angle loss adds a gap-trend penalty and the leaked accumulation
     of that one-step position gap. The acceleration command uses

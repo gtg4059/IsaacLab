@@ -9,8 +9,8 @@ The expert group carries the current arm state, the path targets
 ``q``, ``qd``, ``qdd``, ``tau``, a mask, a hold flag, and the
 inverse-dynamics mass and bias. On both plants the path loss matches
 the joint angle ``q``.
-When the arm is late, the angle target is one sample ahead of the
-nearest pose. The angle loss is the behind error, plus a penalty when
+The angle target is one sample ahead of the floor sample, including
+when the arm is late. The angle loss is the behind error, plus a penalty when
 the predicted gap does not shrink, plus the leaked accumulation of
 that one-step position gap. A command that shrinks the gap has behind
 error 0 even if the target is not reached in that step. An angle

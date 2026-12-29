@@ -9,8 +9,8 @@ The parent scene is the CRI-F UR10 reach. This plant writes the sent velocity
 onto a stiffness-0, damping-1e25 drive. ``run_cri_filter`` certifies
 ``q + qd_cmd * dt`` at that velocity. The short-spline expert uses the same
 start and goal as the torque plant. On the path the behavior-cloning angle
-target is the selected sample, one step behind the next sample. When the
-arm is late, the angle target is one sample ahead of the nearest pose.
+target is one sample ahead of the floor sample. A late arm keeps that
+same floor-plus-one angle.
 The path loss matches ``q``. The angle loss adds a gap-trend penalty and
 the leaked accumulation of that one-step position gap. An angle ahead of
 the target has loss 0. After the path the loss holds ``q_reach``.
@@ -54,8 +54,8 @@ class UR10CRIFVelReachEnvCfg(UR10CRIFReachEnvCfg):
         self.actions.arm_action.joint_effort_limit = effort_limit
         # Live share stays 0 until _FILTER_ON_STEP. The table still loads
         # because expert_bc_enable carries fraction_on. On the path the angle
-        # target is the selected sample. Late arms aim one sample ahead of
-        # the nearest pose. The path loss matches q. The angle loss adds a
+        # target is one sample ahead of the floor sample. A late arm keeps
+        # that same floor-plus-one angle. The path loss matches q. The angle loss adds a
         # gap-trend penalty and the leaked accumulation of that one-step
         # position gap. An angle ahead of the target has loss 0. After the
         # path the loss holds q_reach.

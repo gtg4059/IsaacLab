@@ -16,10 +16,9 @@ Until ``expert_closed_loop`` is set, the command is the sample at the
 wall-clock step. After that, each control step takes the next sample. A
 sample further ahead, at most ``expert_match_window`` later, replaces it
 when that pose is within ``expert_match_limit`` and closer. The angle
-target is the selected sample, one step behind the previous next-sample
-target. Table ``qd``, ``qdd``, and ``tau`` keep the next-sample index.
-When the arm is behind the schedule or off the schedule pose, the angle
-target is one sample ahead of the nearest pose. The mask stays on until the episode resets. Past the last
+target is one sample ahead of the floor sample. Table ``qd``, ``qdd``,
+and ``tau`` keep the next-sample index. A late arm keeps that same
+floor-plus-one angle. The mask stays on until the episode resets. Past the last
 command, the target is ``q_reach``, the joint angle at the end of the
 path. ``qd = 0`` only after the arm is at ``q_reach``.
 A rollback to the spawn pose selects sample 0 again.
@@ -63,8 +62,6 @@ EXPERT_HOLD_INDEX = 37
 EXPERT_MASS_INDEX = 38
 EXPERT_BIAS_INDEX = 74
 EXPERT_INTEGRAL_INDEX = 80
-# Late catch-up aims this many pose samples ahead of the nearest pose.
-_CATCHUP_LEAD = 1
 # Leaked accumulation of the one-step position gap. Reset and OVF rewind clear it.
 ANGLE_I_LEAK = 0.95
 ANGLE_I_MAX = 2.0
@@ -189,7 +186,7 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
         else:
             packed = self._clock_command(active)
         mass, bias = self._arm_mass_bias()
-        packed = self._catchup_if_late(active, packed)
+        packed = self._angle_from_floor(active, packed)
         out[active, 12:18] = packed[0]
         out[active, 18:24] = packed[1]
         out[active, 24:30] = packed[2]
@@ -239,17 +236,13 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Path sample targets, or the reach hold.
 
-        ``pose`` is the next sample. Table ``qd`` uses that sample. ``angle``
-        is the selected sample, one step behind ``pose``. The angle target
-        uses ``angle``, unless the arm is already at that pose. Then the
-        angle target is the next sample so the first step can leave the start.
-        ``qdd`` and ``tau`` stay on the command that leaves ``angle``.
+        ``pose`` is the next sample, one step ahead of the floor. The angle
+        target uses that next sample. Table ``qd`` uses that sample.
+        ``qdd`` and ``tau`` stay on the command that leaves the floor.
         """
+        del angle, q_now
         cmd = torch.clamp(pose - 1, min=0)
-        q_angle = self._q[path, angle]
-        q_next = self._q[path, pose]
-        at_angle = torch.linalg.norm(q_now - q_angle, dim=-1) <= self._sample_gap(path, angle)
-        q_target = torch.where(at_angle.unsqueeze(-1), q_next, q_angle)
+        q_target = self._q[path, pose]
         qd_target = self._qd[path, pose]
         qdd_target = self._qdd[path, cmd]
         tau_target = self._tau[path, cmd]
@@ -281,12 +274,12 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
         nearest_dist = dist.gather(1, nearest.unsqueeze(1)).squeeze(1)
         return nearest, nearest_dist
 
-    def _catchup_if_late(
+    def _angle_from_floor(
         self,
         active: torch.Tensor,
         packed: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """When late, aim the angle one sample ahead of the nearest pose."""
+        """Keep the angle on the sample one step ahead of the floor."""
         q_target, qd_target, qdd_target, tau_target, mask, hold = packed
         env_ids = active.nonzero(as_tuple=False).flatten()
         path = self.path_id[env_ids]
@@ -299,21 +292,12 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
             floor = torch.minimum(floor, length)
         else:
             floor = torch.minimum(self.spline_step[env_ids].clamp(min=0), length)
-        nearest, _ = self._nearest_pose(path, q_now, length)
-        sched = self._q[path, floor]
-        late = (nearest < floor) | (
-            torch.linalg.norm(q_now - sched, dim=-1) > self._sample_gap(path, floor)
-        )
+        next_idx = torch.minimum(floor + 1, length)
+        q_target = self._q[path, next_idx]
         reach_gap = torch.linalg.norm(q_now - self._q_reach[path], dim=-1)
         hold_late = hold_on & (reach_gap > 0.05)
-        use_catch = late | hold_late
-        at_floor = torch.linalg.norm(q_now - sched, dim=-1) <= self._sample_gap(path, floor)
-        next_idx = torch.minimum(floor + 1, length)
-        current_idx = torch.where(hold_on, length, torch.where(at_floor, next_idx, floor))
-        catch_idx = torch.minimum(current_idx, torch.minimum(nearest + _CATCHUP_LEAD, length))
-        q_catch = self._q[path, catch_idx]
-        q_target = torch.where(use_catch.unsqueeze(-1), q_catch, q_target)
         hold = torch.where(hold_late, torch.zeros_like(hold), hold)
+        q_target = torch.where(hold_on.unsqueeze(-1), self._q_reach[path], q_target)
         return q_target, qd_target, qdd_target, tau_target, mask, hold
 
     def rewind_spline_step(self, env_ids: torch.Tensor) -> None:
@@ -326,7 +310,7 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
     def _closed_loop_command(
         self, active: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Angle target at the selected sample. Table rates stay on the next sample."""
+        """Angle target one sample ahead of the selected floor. Table rates stay on the next sample."""
         env_ids = active.nonzero(as_tuple=False).flatten()
         path = self.path_id[env_ids]
         issued = self.spline_step[env_ids]
