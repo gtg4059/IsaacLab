@@ -204,7 +204,7 @@ class CRIFObservationsCfg:
 
     @configclass
     class ExpertCfg(ObsGroup):
-        """Current state, spline targets, inverse dynamics, mask, hold, and angle integral. The actor does not read this group."""
+        """Current state, spline targets, inverse dynamics, mask, hold, delayed angle integral, path, and target sample. The actor does not read this group."""
 
         target = ObsTerm(func=mdp.spline_expert_target, params={"command_name": "ee_pose"})
 
@@ -324,7 +324,7 @@ class CRIFTerminationsCfg:
     # 1.6 until _OVF_THRESHOLD_STEP, then 1.2.
     OVF = DoneTerm(
         func=mdp.cri_boundary_continue,
-        params={"threshold": 1.6},
+        params={"threshold": 1.2},
     )
 
 
@@ -398,11 +398,9 @@ class CRIFCurriculumCfg:
     sample. A late arm keeps that same floor-plus-one angle. On both
     plants the path loss
     matches ``q``.
-    The angle loss keeps the remaining predicted angle error, adds a
-    gap-trend penalty, and adds the leaked accumulation of that one-step
-    position gap. The acceleration command uses smaller P and I weights
-    than the velocity command. An angle ahead of the target has loss 0.
-    After the path the loss holds ``q_reach``.
+    The angle loss is the exponential of the leaked accumulation of the
+    delayed angle gap. An angle ahead of the target has loss 0 and adds
+    0 to that accumulation. After the path the loss holds ``q_reach``.
     """
 
     # −0.02 until iteration 4000, then −1.
@@ -515,18 +513,18 @@ class CRIFCurriculumCfg:
     )
     # 1.6 until iteration 16000, then 1.2.
     # rewind_on_cri reads this line.
-    ovf_threshold = CurrTerm(
-        func=mdp.modify_term_cfg,
-        params={
-            "address": "terminations.OVF.params.threshold",
-            "modify_fn": mdp.reward_weight_step_by_step,
-            "modify_params": {
-                "switch_step": _OVF_THRESHOLD_STEP,
-                "initial_weight": 1.4,
-                "final_weight": 1.2,
-            },
-        },
-    )
+    # ovf_threshold = CurrTerm(
+    #     func=mdp.modify_term_cfg,
+    #     params={
+    #         "address": "terminations.OVF.params.threshold",
+    #         "modify_fn": mdp.reward_weight_step_by_step,
+    #         "modify_params": {
+    #             "switch_step": _OVF_THRESHOLD_STEP,
+    #             "initial_weight": 1.4,
+    #             "final_weight": 1.2,
+    #         },
+    #     },
+    # )
     # # At this step the expert floor becomes 0. The lambda_on cap stays.
     # expert_bc_release = CurrTerm(
     #     func=mdp.expert_bc_release_curriculum,

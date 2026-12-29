@@ -9,8 +9,9 @@ A fraction of the resets that draw a new target spawn the arm at a spline
 start and set the target to that spline's end pose. Timeout and OVF keep
 the target and put the arm back at that start. The expert observation
 carries the current state, the path targets, the inverse-dynamics mass
-and bias, a mask, a hold flag, and the leaked accumulation of the
-one-step position gap. The actor does not read that group.
+and bias, a mask, a hold flag, the leaked accumulation of the delayed
+angle gap, the path index, and the angle-target sample. The actor does
+not read that group.
 
 Until ``expert_closed_loop`` is set, the command is the sample at the
 wall-clock step. After that, each control step takes the next sample. A
@@ -27,8 +28,10 @@ the behavior-cloning average.
 
 The expert vector is current ``q``, current ``qd``, target ``q``, target
 ``qd``, target ``qdd``, target ``tau``, the mask, a hold flag, the
-joint-block mass matrix, the Coriolis-plus-gravity bias, and the leaked
-accumulation of the one-step position gap.
+joint-block mass matrix, the Coriolis-plus-gravity bias, the leaked
+accumulation of the delayed angle gap, the path index, and the
+angle-target sample. A pose ahead of that sample adds 0 to the
+accumulation.
 """
 
 from __future__ import annotations
@@ -43,6 +46,7 @@ from isaaclab.envs.mdp.commands.pose_command import UniformPoseTrigCommand
 from isaaclab.utils import configclass
 from isaaclab.utils.math import quat_unique, subtract_frame_transforms
 
+from .angle_lag_loss import ANGLE_I_LEAK, ANGLE_I_MAX, delayed_angle_gap
 from isaaclab_tasks.manager_based.manipulation.reach.spline_expert_table import expert_lambda, load_table
 
 if TYPE_CHECKING:
@@ -56,15 +60,14 @@ _ARM_JOINTS = (
     "wrist_2_joint",
     "wrist_3_joint",
 )
-EXPERT_OBS_WIDTH = 81
+EXPERT_OBS_WIDTH = 83
 EXPERT_MASK_INDEX = 36
 EXPERT_HOLD_INDEX = 37
 EXPERT_MASS_INDEX = 38
 EXPERT_BIAS_INDEX = 74
 EXPERT_INTEGRAL_INDEX = 80
-# Leaked accumulation of the one-step position gap. Reset and OVF rewind clear it.
-ANGLE_I_LEAK = 0.95
-ANGLE_I_MAX = 2.0
+EXPERT_PATH_INDEX = 81
+EXPERT_TARGET_INDEX = 82
 
 
 class SplineExpertPoseCommand(UniformPoseTrigCommand):
@@ -169,7 +172,7 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
         self.spline_step[active] += 1
 
     def pack_expert_obs(self) -> torch.Tensor:
-        """Current state, path targets, inverse dynamics, mask, hold, and leftover integral. Shape ``(num_envs, 81)``."""
+        """Current state, path targets, inverse dynamics, mask, hold, delayed integral, path, and target sample. Shape ``(num_envs, 83)``."""
         out = torch.zeros(self.num_envs, EXPERT_OBS_WIDTH, device=self.device)
         if self._actions is None:
             return out
@@ -177,6 +180,7 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
         arm = self._arm_ids
         out[:, 0:6] = self.robot.data.joint_pos[:, arm]
         out[:, 6:12] = self.robot.data.joint_vel[:, arm]
+        out[:, EXPERT_PATH_INDEX] = self.path_id.to(dtype=out.dtype)
         active = self.path_id >= 0
         if not bool(active.any()):
             self.angle_integral.zero_()
@@ -196,12 +200,17 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
         out[active, EXPERT_MASS_INDEX:EXPERT_BIAS_INDEX] = mass[active].reshape(int(active.sum()), 36)
         out[active, EXPERT_BIAS_INDEX:EXPERT_INTEGRAL_INDEX] = bias[active]
         out[:, EXPERT_INTEGRAL_INDEX] = self.angle_integral
-        q_now = out[:, 0:6]
-        q_target = out[:, 12:18]
+        env_ids = active.nonzero(as_tuple=False).flatten()
+        path = self.path_id[env_ids]
+        length = self._lengths[path]
+        q_now = out[env_ids, 0:6]
+        nearest, _ = self._nearest_pose(path, q_now, length)
+        lag = delayed_angle_gap(q_now, packed[0], nearest, packed[6], packed[5])
+        out[env_ids, EXPERT_TARGET_INDEX] = packed[6].to(dtype=out.dtype)
         dt = float(self._step_dt)
-        gap = torch.linalg.norm(q_target - q_now, dim=-1)
-        leaked = ANGLE_I_LEAK * self.angle_integral + gap * dt
-        self.angle_integral = torch.where(active, leaked.clamp(max=ANGLE_I_MAX), torch.zeros_like(leaked))
+        leaked = ANGLE_I_LEAK * self.angle_integral[env_ids] + lag * dt
+        self.angle_integral[env_ids] = leaked.clamp(max=ANGLE_I_MAX)
+        self.angle_integral[~active] = 0.0
         return out
 
     def _arm_mass_bias(self) -> tuple[torch.Tensor, torch.Tensor]:
@@ -278,7 +287,7 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
         self,
         active: torch.Tensor,
         packed: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Keep the angle on the sample one step ahead of the floor."""
         q_target, qd_target, qdd_target, tau_target, mask, hold = packed
         env_ids = active.nonzero(as_tuple=False).flatten()
@@ -298,7 +307,8 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
         hold_late = hold_on & (reach_gap > 0.05)
         hold = torch.where(hold_late, torch.zeros_like(hold), hold)
         q_target = torch.where(hold_on.unsqueeze(-1), self._q_reach[path], q_target)
-        return q_target, qd_target, qdd_target, tau_target, mask, hold
+        target_index = torch.where(hold_on, length, next_idx)
+        return q_target, qd_target, qdd_target, tau_target, mask, hold, target_index
 
     def rewind_spline_step(self, env_ids: torch.Tensor) -> None:
         """The arm is back at the stored start. The next expert sample is 0."""
@@ -542,7 +552,7 @@ def select_time_aligned_sample(
 
 
 def spline_expert_target(env: ManagerBasedEnv, command_name: str = "ee_pose") -> torch.Tensor:
-    """Expert state, path targets, inverse dynamics, mask, hold, and angle integral. Zeros when this command has no spline table."""
+    """Expert state, path targets, inverse dynamics, mask, hold, delayed angle integral, path, and target sample. Zeros when this command has no spline table."""
     term = env.command_manager.get_term(command_name)
     pack = getattr(term, "pack_expert_obs", None)
     if pack is None:

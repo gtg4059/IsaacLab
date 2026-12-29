@@ -6,19 +6,16 @@
 """PPO with a masked behavior-cloning error on the spline command.
 
 The expert group carries the current arm state, the path targets
-``q``, ``qd``, ``qdd``, ``tau``, a mask, a hold flag, and the
-inverse-dynamics mass and bias. On both plants the path loss matches
-the joint angle ``q``.
+``q``, ``qd``, ``qdd``, ``tau``, a mask, a hold flag, the
+inverse-dynamics mass and bias, the leaked delayed-angle integral,
+the path index, and the angle-target sample. On both plants the path
+loss matches the joint angle ``q``.
 The angle target is one sample ahead of the floor sample, including
-when the arm is late. The angle loss is the remaining predicted angle
-error, plus a penalty when the predicted gap does not shrink, plus the
-leaked accumulation of that one-step position gap. A shrinking gap
-still keeps the remaining predicted error. An angle ahead of the
-target has loss 0. The acceleration command uses smaller
-P and I weights than the velocity command, so the same angle error
-asks for a smaller speed change. After the path the hold loss uses
-the same angle terms on ``q_reach``, unless the arm is still short of
-that pose. The actor and the critic do not read the expert group.
+when the arm is late. The angle loss is ``exp(gain * I) - 1`` on the
+leaked accumulation of the delayed angle gap. A predicted pose ahead
+of the angle target has loss 0 and adds 0 to that accumulation. After
+the path the hold loss uses the same accumulation on the gap to
+``q_reach``. The actor and the critic do not read the expert group.
 """
 
 from __future__ import annotations
@@ -28,22 +25,19 @@ import torch.nn as nn
 
 from rsl_rl.algorithms.ppo import PPO
 
-from isaaclab_tasks.manager_based.manipulation.reach.mdp.spline_expert import (
-    ANGLE_I_LEAK,
-    ANGLE_I_MAX,
-    EXPERT_INTEGRAL_INDEX,
-    EXPERT_OBS_WIDTH,
+from isaaclab_tasks.manager_based.manipulation.reach.mdp.angle_lag_loss import (
+    accumulated_delay_loss,
+    delayed_angle_gap,
+    path_ahead,
 )
-
-# Angle PID weights. Accel uses smaller P and I because one qdd step
-# changes speed more than the velocity command. Velocity I is large
-# enough that the leaked late gap outweighs the instantaneous P term.
-_ANGLE_P_WEIGHT_VEL = 1.0
-_ANGLE_D_WEIGHT_VEL = 1.0
-_ANGLE_I_WEIGHT_VEL = 0.55
-_ANGLE_P_WEIGHT_ACC = 0.2
-_ANGLE_D_WEIGHT_ACC = 1.0
-_ANGLE_I_WEIGHT_ACC = 0.05
+from isaaclab_tasks.manager_based.manipulation.reach.mdp.spline_expert import (
+    EXPERT_HOLD_INDEX,
+    EXPERT_INTEGRAL_INDEX,
+    EXPERT_MASK_INDEX,
+    EXPERT_OBS_WIDTH,
+    EXPERT_PATH_INDEX,
+    EXPERT_TARGET_INDEX,
+)
 
 
 class ExpertPPO(PPO):
@@ -229,9 +223,11 @@ class ExpertPPO(PPO):
         q_target = expert[:, 12:18].detach()
         # The expert vector still carries table qd, qdd, tau, mass, and bias.
         # The path loss matches the one-step joint angle.
-        mask = expert[:, 36].detach()
-        hold = expert[:, 37].detach()
+        mask = expert[:, EXPERT_MASK_INDEX].detach()
+        hold = expert[:, EXPERT_HOLD_INDEX].detach()
         angle_integral = expert[:, EXPERT_INTEGRAL_INDEX].detach()
+        path = expert[:, EXPERT_PATH_INDEX].detach().to(dtype=torch.long)
+        target_index = expert[:, EXPERT_TARGET_INDEX].detach().to(dtype=torch.long)
         mean = self.actor.output_mean[:original_batch_size]
         if mean.shape[-1] != 6:
             raise RuntimeError(f"Actor mean width is {mean.shape[-1]}, expected 6.")
@@ -251,49 +247,30 @@ class ExpertPPO(PPO):
             qd_end = torch.maximum(torch.minimum(qd_end, limit), -limit)
             qdd_cmd = (qd_end - qd) / dt
         q_pred = q + qd_end * dt
-        q_err = _angle_pid_error(q, q_pred, q_target, angle_integral, dt, velocity)
-        hold_err = q_err
-        path_err = q_err
-        per_env = torch.where(hold > 0.5, hold_err, path_err)
+        q_err = _delayed_angle_loss(command, q_pred, q_target, angle_integral, path, target_index, hold, dt)
+        per_env = q_err
         weight = mask.sum()
         if float(weight) <= 0.0:
             return per_env.sum() * 0.0
         return (per_env * mask).sum() / weight
 
 
-def _angle_pid_error(
-    q: torch.Tensor,
+def _delayed_angle_loss(
+    command,
     q_pred: torch.Tensor,
     q_target: torch.Tensor,
     angle_integral: torch.Tensor,
+    path: torch.Tensor,
+    target_index: torch.Tensor,
+    hold: torch.Tensor,
     dt: float,
-    velocity: bool,
 ) -> torch.Tensor:
-    """Remaining predicted angle error, gap-trend penalty, and leaked accumulation."""
-    if velocity:
-        p_weight = _ANGLE_P_WEIGHT_VEL
-        d_weight = _ANGLE_D_WEIGHT_VEL
-        i_weight = _ANGLE_I_WEIGHT_VEL
-    else:
-        p_weight = _ANGLE_P_WEIGHT_ACC
-        d_weight = _ANGLE_D_WEIGHT_ACC
-        i_weight = _ANGLE_I_WEIGHT_ACC
-    gap = torch.linalg.norm(q_target - q, dim=-1)
-    gap_pred = torch.linalg.norm(q_target - q_pred, dim=-1)
-    # P is the remaining predicted angle. A shrinking step still pays
-    # for the gap that is left. Ahead of the target, P is 0.
-    p_err = _behind_angle_error(q, q_pred, q_target)
-    d_err = (gap_pred - gap).clamp(min=0.0).pow(2)
-    integral_pred = (ANGLE_I_LEAK * angle_integral + gap_pred * dt).clamp(max=ANGLE_I_MAX)
-    i_err = integral_pred.pow(2)
-    return p_weight * p_err + d_weight * d_err + i_weight * i_err
-
-
-def _behind_angle_error(q: torch.Tensor, q_pred: torch.Tensor, q_target: torch.Tensor) -> torch.Tensor:
-    """Angle MSE when ``q_pred`` is still short of ``q_target``. Ahead has error 0."""
-    remain = q_target - q
-    remain_n = torch.linalg.norm(remain, dim=-1)
-    progress = ((q_pred - q) * remain).sum(dim=-1) / remain_n.clamp(min=1.0e-8)
-    behind = (remain_n <= 1.0e-8) | (progress < remain_n)
-    full = (q_pred - q_target).pow(2).mean(dim=-1)
-    return torch.where(behind, full, torch.zeros_like(full))
+    """Exponential delayed-angle accumulation. A predicted pose ahead of the target has loss 0."""
+    if getattr(command, "_actions", None) is None:
+        return q_pred.sum(dim=-1) * 0.0
+    path_safe = path.clamp(min=0)
+    length = command._lengths[path_safe]
+    nearest_pred, _ = command._nearest_pose(path_safe, q_pred, length)
+    lag_pred = delayed_angle_gap(q_pred, q_target, nearest_pred, target_index, hold)
+    ahead = path_ahead(nearest_pred, target_index, hold)
+    return accumulated_delay_loss(angle_integral, lag_pred, dt, ahead)
