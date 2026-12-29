@@ -509,8 +509,8 @@ class CRIFCurriculumCfg:
             "command_name": "ee_pose",
             "lambda_start": 0.2,
             "fraction_start": 0.2,
-            "lambda_on": 0.5,
-            "fraction_on": 0.5,
+            "lambda_on": 0.8,
+            "fraction_on": 0.4,
         },
     )
     # 1.6 until iteration 16000, then 1.2.
