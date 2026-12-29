@@ -86,7 +86,7 @@ _FILTER_ON_STEP = 48 * 8000
 # At this step they become fraction_on and lambda_on.
 _EXPERT_BC_ON_STEP = 48 * 8000
 # Rollback stays at 1.6 until this step, then jumps to 1.2.
-_OVF_THRESHOLD_STEP = 48 * 16000
+_OVF_THRESHOLD_STEP = 48 * 12000
 # After the flat lambda_on, the floor becomes 0. The cap stays.
 # _EXPERT_BC_RELEASE_STEP = 48 * 24000
 
@@ -522,7 +522,7 @@ class CRIFCurriculumCfg:
             "modify_fn": mdp.reward_weight_step_by_step,
             "modify_params": {
                 "switch_step": _OVF_THRESHOLD_STEP,
-                "initial_weight": 1.6,
+                "initial_weight": 1.4,
                 "final_weight": 1.2,
             },
         },
