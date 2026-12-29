@@ -226,7 +226,9 @@ class UR10CRIFReachEnvCfg(CRIFReachEnvCfg):
         # On the path the angle target is the selected sample. Late arms aim
         # at most two samples ahead of the nearest pose. Table tau, qd, and
         # qdd stay the guidelines. The angle loss adds a gap-trend penalty
-        # and a leaked integral. After the path the loss holds q_reach.
+        # and a leaked leftover after the table-speed step. Accel uses
+        # smaller P and I weights than the velocity command.
+        # After the path the loss holds q_reach.
         self.commands.ee_pose.expert_lambda_max = 0.0
         self.commands.ee_pose.expert_lambda_min = 0.0
 

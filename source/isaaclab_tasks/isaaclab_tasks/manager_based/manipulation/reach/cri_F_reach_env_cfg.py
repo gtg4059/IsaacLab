@@ -394,11 +394,13 @@ class CRIFCurriculumCfg:
     behind the next sample. When the arm is late, that angle is at most
     two samples ahead of the nearest pose. Table ``qd``, ``qdd``, and
     ``tau`` stay the rate guidelines. On an acceleration command
-    the path loss matches ``tau``, ``qd``, ``qdd``, and ``q``. On a velocity command
-    the path loss matches ``qd`` and ``q``. The angle loss adds a
-    gap-trend penalty and a leaked angle-error integral. Faster rates
-    and an angle ahead of the target have loss 0. After the path the
-    loss holds ``q_reach``.
+    the path loss matches ``tau``, ``qd``, ``qdd``, and ``q``.
+    On a velocity command the path loss matches ``qd`` and ``q``.
+    The angle loss adds a gap-trend penalty and a leaked leftover
+    after the table-speed step. The acceleration command uses
+    smaller P and I weights than the velocity command. Faster rates
+    and an angle ahead of the target have loss 0. After the path
+    the loss holds ``q_reach``.
     """
 
     # −0.02 until iteration 4000, then −1.

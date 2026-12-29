@@ -9,8 +9,8 @@ A fraction of the resets that draw a new target spawn the arm at a spline
 start and set the target to that spline's end pose. Timeout and OVF keep
 the target and put the arm back at that start. The expert observation
 carries the current state, the path targets, the inverse-dynamics mass
-and bias, a mask, a hold flag, and the leaked angle-error integral.
-The actor does not read that group.
+and bias, a mask, a hold flag, and the leaked leftover after the
+table-speed step. The actor does not read that group.
 
 Until ``expert_closed_loop`` is set, the command is the sample at the
 wall-clock step. After that, each control step takes the next sample. A
@@ -30,7 +30,7 @@ the behavior-cloning average.
 The expert vector is current ``q``, current ``qd``, target ``q``, target
 ``qd``, target ``qdd``, target ``tau``, the mask, a hold flag, the
 joint-block mass matrix, the Coriolis-plus-gravity bias, and the leaked
-angle-error integral.
+leftover after the table-speed step.
 """
 
 from __future__ import annotations
@@ -66,7 +66,7 @@ EXPERT_BIAS_INDEX = 74
 EXPERT_INTEGRAL_INDEX = 80
 # Late catch-up aims at most this many pose samples ahead of the nearest pose.
 _CATCHUP_LEAD = 2
-# Leaked integral of angle L2. Reset and OVF rewind clear it.
+# Leaked leftover after the table-speed step. Reset and OVF rewind clear it.
 ANGLE_I_LEAK = 0.95
 ANGLE_I_MAX = 2.0
 
@@ -173,7 +173,7 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
         self.spline_step[active] += 1
 
     def pack_expert_obs(self) -> torch.Tensor:
-        """Current state, path targets, inverse dynamics, mask, hold, and angle integral. Shape ``(num_envs, 81)``."""
+        """Current state, path targets, inverse dynamics, mask, hold, and leftover integral. Shape ``(num_envs, 81)``."""
         out = torch.zeros(self.num_envs, EXPERT_OBS_WIDTH, device=self.device)
         if self._actions is None:
             return out
@@ -201,9 +201,14 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
         out[active, EXPERT_BIAS_INDEX:EXPERT_INTEGRAL_INDEX] = bias[active]
         out[:, EXPERT_INTEGRAL_INDEX] = self.angle_integral
         q_now = out[:, 0:6]
+        qd_now = out[:, 6:12]
         q_target = out[:, 12:18]
-        gap = torch.linalg.norm(q_target - q_now, dim=-1)
-        leaked = ANGLE_I_LEAK * self.angle_integral + gap * float(self._step_dt)
+        qd_target = out[:, 18:24]
+        dt = float(self._step_dt)
+        gap_vel = torch.linalg.norm(q_target - (q_now + qd_now * dt), dim=-1)
+        gap_table = torch.linalg.norm(q_target - (q_now + qd_target * dt), dim=-1)
+        leftover = (gap_vel - gap_table).clamp(min=0.0)
+        leaked = ANGLE_I_LEAK * self.angle_integral + leftover * dt
         self.angle_integral = torch.where(active, leaked.clamp(max=ANGLE_I_MAX), torch.zeros_like(leaked))
         return out
 

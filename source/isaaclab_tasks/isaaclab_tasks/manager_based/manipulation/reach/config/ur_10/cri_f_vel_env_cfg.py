@@ -13,8 +13,8 @@ target is the selected sample, one step behind the next sample. Table
 velocity stays on the next sample. When the arm is late, the angle target
 is at most two samples ahead of the nearest pose. Table velocity stays
 the rate guideline. The angle loss adds a gap-trend penalty and a
-leaked angle-error integral. Faster speed and an angle ahead of the
-target have loss 0. After the path the loss holds ``q_reach``.
+leaked leftover after the table-speed step. Faster speed and an angle
+ahead of the target have loss 0. After the path the loss holds ``q_reach``.
 """
 
 from isaaclab.utils import configclass
@@ -57,9 +57,9 @@ class UR10CRIFVelReachEnvCfg(UR10CRIFReachEnvCfg):
         # because expert_bc_enable carries fraction_on. On the path the angle
         # target is the selected sample. Late arms aim at most two samples
         # ahead of the nearest pose. Table qd stays the rate guideline.
-        # The angle loss adds a gap-trend penalty and a leaked integral.
-        # Faster speed and an angle ahead of the target have loss 0.
-        # After the path the loss holds q_reach.
+        # The angle loss adds a gap-trend penalty and a leaked leftover
+        # after the table-speed step. Faster speed and an angle ahead of
+        # the target have loss 0. After the path the loss holds q_reach.
         self.commands.ee_pose.expert_fraction = 0.0
 
 

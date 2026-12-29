@@ -12,12 +12,14 @@ loss matches table ``tau``, ``qd``, ``qdd``, and the joint angle ``q``.
 On a velocity command the path loss matches table ``qd`` and ``q``.
 When the arm is late, only the angle target moves ahead. The angle
 loss is the behind error, plus a penalty when the predicted gap does
-not shrink, plus the leaked angle-error integral. A command that
-shrinks the gap has behind error 0 even if the target is not reached
-in that step. Faster path speed and an angle ahead of the target have
-loss 0. After the path the hold loss uses the same angle terms on
-``q_reach``, unless the arm is still short of that pose. The actor and
-the critic do not read the expert group.
+not shrink, plus the leaked leftover after the table-speed step. A
+command that shrinks the gap has behind error 0 even if the target is
+not reached in that step. Faster path speed and an angle ahead of the
+target have loss 0. The acceleration command uses smaller P and I
+weights than the velocity command, so the same angle error asks for a
+smaller speed change. After the path the hold loss uses the same
+angle terms on ``q_reach``, unless the arm is still short of that
+pose. The actor and the critic do not read the expert group.
 """
 
 from __future__ import annotations
@@ -34,9 +36,14 @@ from isaaclab_tasks.manager_based.manipulation.reach.mdp.spline_expert import (
     EXPERT_OBS_WIDTH,
 )
 
-# Angle trend and integral weights on top of the behind-angle error.
-_ANGLE_D_WEIGHT = 1.0
-_ANGLE_I_WEIGHT = 0.1
+# Angle PID weights. Accel uses smaller P and I because one qdd step
+# changes speed more than the velocity command.
+_ANGLE_P_WEIGHT_VEL = 1.0
+_ANGLE_D_WEIGHT_VEL = 1.0
+_ANGLE_I_WEIGHT_VEL = 0.1
+_ANGLE_P_WEIGHT_ACC = 0.2
+_ANGLE_D_WEIGHT_ACC = 1.0
+_ANGLE_I_WEIGHT_ACC = 0.05
 
 
 class ExpertPPO(PPO):
@@ -247,7 +254,7 @@ class ExpertPPO(PPO):
             qd_end = torch.maximum(torch.minimum(qd_end, limit), -limit)
             qdd_cmd = (qd_end - qd) / dt
         q_pred = q + qd_end * dt
-        q_err = _angle_pid_error(q, q_pred, q_target, angle_integral, dt)
+        q_err = _angle_pid_error(q, q_pred, q_target, qd_target, angle_integral, dt, velocity)
         hold_err = q_err
         qd_err = _slow_rate_error(qd_end, qd_target)
         qdd_err = _slow_rate_error(qdd_cmd, qdd_target)
@@ -270,20 +277,33 @@ def _angle_pid_error(
     q: torch.Tensor,
     q_pred: torch.Tensor,
     q_target: torch.Tensor,
+    qd_target: torch.Tensor,
     angle_integral: torch.Tensor,
     dt: float,
+    velocity: bool,
 ) -> torch.Tensor:
-    """Behind-angle error, gap-trend penalty, and leaked integral of the predicted gap."""
+    """Behind-angle error, gap-trend penalty, and leaked leftover after the table step."""
+    if velocity:
+        p_weight = _ANGLE_P_WEIGHT_VEL
+        d_weight = _ANGLE_D_WEIGHT_VEL
+        i_weight = _ANGLE_I_WEIGHT_VEL
+    else:
+        p_weight = _ANGLE_P_WEIGHT_ACC
+        d_weight = _ANGLE_D_WEIGHT_ACC
+        i_weight = _ANGLE_I_WEIGHT_ACC
     gap = torch.linalg.norm(q_target - q, dim=-1)
     gap_pred = torch.linalg.norm(q_target - q_pred, dim=-1)
+    gap_table = torch.linalg.norm(q_target - (q + qd_target * dt), dim=-1)
     shrinking = gap_pred + 1.0e-6 < gap
     behind = _behind_angle_error(q, q_pred, q_target)
-    # A shrinking gap is enough for this step. The integral still sees the leftover.
+    # A shrinking gap is enough for this step. The integral still sees leftover
+    # past the table-speed step, so I does not ask to close the whole gap now.
     p_err = torch.where(shrinking, torch.zeros_like(behind), behind)
     d_err = (gap_pred - gap).clamp(min=0.0).pow(2)
-    integral_pred = (ANGLE_I_LEAK * angle_integral + gap_pred * dt).clamp(max=ANGLE_I_MAX)
+    leftover = (gap_pred - gap_table).clamp(min=0.0)
+    integral_pred = (ANGLE_I_LEAK * angle_integral + leftover * dt).clamp(max=ANGLE_I_MAX)
     i_err = integral_pred.pow(2)
-    return p_err + _ANGLE_D_WEIGHT * d_err + _ANGLE_I_WEIGHT * i_err
+    return p_weight * p_err + d_weight * d_err + i_weight * i_err
 
 
 def _behind_angle_error(q: torch.Tensor, q_pred: torch.Tensor, q_target: torch.Tensor) -> torch.Tensor:
