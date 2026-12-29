@@ -10,11 +10,11 @@ The expert group carries the current arm state, the path targets
 inverse-dynamics mass and bias. On both plants the path loss matches
 the joint angle ``q``.
 The angle target is one sample ahead of the floor sample, including
-when the arm is late. The angle loss is the behind error, plus a penalty when
-the predicted gap does not shrink, plus the leaked accumulation of
-that one-step position gap. A command that shrinks the gap has behind
-error 0 even if the target is not reached in that step. An angle
-ahead of the target has loss 0. The acceleration command uses smaller
+when the arm is late. The angle loss is the remaining predicted angle
+error, plus a penalty when the predicted gap does not shrink, plus the
+leaked accumulation of that one-step position gap. A shrinking gap
+still keeps the remaining predicted error. An angle ahead of the
+target has loss 0. The acceleration command uses smaller
 P and I weights than the velocity command, so the same angle error
 asks for a smaller speed change. After the path the hold loss uses
 the same angle terms on ``q_reach``, unless the arm is still short of
@@ -36,10 +36,11 @@ from isaaclab_tasks.manager_based.manipulation.reach.mdp.spline_expert import (
 )
 
 # Angle PID weights. Accel uses smaller P and I because one qdd step
-# changes speed more than the velocity command.
+# changes speed more than the velocity command. Velocity I is large
+# enough that the leaked late gap outweighs the instantaneous P term.
 _ANGLE_P_WEIGHT_VEL = 1.0
 _ANGLE_D_WEIGHT_VEL = 1.0
-_ANGLE_I_WEIGHT_VEL = 0.1
+_ANGLE_I_WEIGHT_VEL = 0.55
 _ANGLE_P_WEIGHT_ACC = 0.2
 _ANGLE_D_WEIGHT_ACC = 1.0
 _ANGLE_I_WEIGHT_ACC = 0.05
@@ -268,7 +269,7 @@ def _angle_pid_error(
     dt: float,
     velocity: bool,
 ) -> torch.Tensor:
-    """Behind-angle error, gap-trend penalty, and leaked one-step position accumulation."""
+    """Remaining predicted angle error, gap-trend penalty, and leaked accumulation."""
     if velocity:
         p_weight = _ANGLE_P_WEIGHT_VEL
         d_weight = _ANGLE_D_WEIGHT_VEL
@@ -279,11 +280,9 @@ def _angle_pid_error(
         i_weight = _ANGLE_I_WEIGHT_ACC
     gap = torch.linalg.norm(q_target - q, dim=-1)
     gap_pred = torch.linalg.norm(q_target - q_pred, dim=-1)
-    shrinking = gap_pred + 1.0e-6 < gap
-    behind = _behind_angle_error(q, q_pred, q_target)
-    # A shrinking gap is enough for this step. The integral still grows with
-    # the remaining one-step gap, so a late arm pays more the longer it stays short.
-    p_err = torch.where(shrinking, torch.zeros_like(behind), behind)
+    # P is the remaining predicted angle. A shrinking step still pays
+    # for the gap that is left. Ahead of the target, P is 0.
+    p_err = _behind_angle_error(q, q_pred, q_target)
     d_err = (gap_pred - gap).clamp(min=0.0).pow(2)
     integral_pred = (ANGLE_I_LEAK * angle_integral + gap_pred * dt).clamp(max=ANGLE_I_MAX)
     i_err = integral_pred.pow(2)

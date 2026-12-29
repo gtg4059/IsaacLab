@@ -270,7 +270,7 @@ class CRIFRewardsCfg:
     )
     # Soft line at 0.96 on the raw CRI of the policy command. y = 0 at or below it.
     # Above it, y = max raw CRI - 0.96. Weight is -0.02, then -1.
-    # Crossing 1.2 rolls the arm back and does not end the episode.
+    # Crossing 1.6 rolls the arm back and does not end the episode.
     ovf_rewind_bonus = RewTerm(
         func=mdp.ovf_rewind_bonus,
         weight=-0.02,
@@ -321,7 +321,7 @@ class CRIFTerminationsCfg:
     # Not an episode end. rewind_on_cri reads this threshold.
     OVF = DoneTerm(
         func=mdp.cri_boundary_continue,
-        params={"threshold": 1.2},
+        params={"threshold": 1.6},
     )
 
 
@@ -394,11 +394,11 @@ class CRIFCurriculumCfg:
     sample. A late arm keeps that same floor-plus-one angle. On both
     plants the path loss
     matches ``q``.
-    The angle loss adds a gap-trend penalty and the leaked accumulation
-    of that one-step position gap. The acceleration command uses
-    smaller P and I weights than the velocity command. An angle
-    ahead of the target has loss 0. After the path
-    the loss holds ``q_reach``.
+    The angle loss keeps the remaining predicted angle error, adds a
+    gap-trend penalty, and adds the leaked accumulation of that one-step
+    position gap. The acceleration command uses smaller P and I weights
+    than the velocity command. An angle ahead of the target has loss 0.
+    After the path the loss holds ``q_reach``.
     """
 
     # −0.02 until iteration 4000, then −1.
