@@ -84,13 +84,13 @@ from isaaclab_tasks.manager_based.manipulation.reach.config.ur_10.agents.rsl_rl_
 _PPO_STEPS_PER_ENV = int(NUM_STEPS_PER_ENV)
 # The raw-CRI penalty switches at this step.
 # A reach keeps ending the episode and paying 600 after it.
-_ONE_SHOT_UNTIL = _PPO_STEPS_PER_ENV * 4000
+_ONE_SHOT_UNTIL = _PPO_STEPS_PER_ENV * 1000
 # The filter and the tracking penalties switch together.
-_FILTER_ON_STEP = _PPO_STEPS_PER_ENV * 8000
+_FILTER_ON_STEP = _PPO_STEPS_PER_ENV * 1000
 # Expert share and BC weight start at fraction_start and lambda_start.
-_FIRST_STEP = _PPO_STEPS_PER_ENV * 6000
+_FIRST_STEP = _PPO_STEPS_PER_ENV * 1000
 # At this step they become fraction_on and lambda_on.
-_EXPERT_BC_ON_STEP = _PPO_STEPS_PER_ENV * 8000
+_EXPERT_BC_ON_STEP = _PPO_STEPS_PER_ENV * 1000
 # Rollback stays at 1.6 until this step, then jumps to 1.2.
 _OVF_THRESHOLD_STEP = _PPO_STEPS_PER_ENV * 12000
 # After the flat lambda_on, the floor becomes 0. The cap stays.
@@ -498,8 +498,8 @@ class CRIFCurriculumCfg:
                 "first_step": _FIRST_STEP,
                 "second_step": _FILTER_ON_STEP,
                 "initial_weight": 0.0,
-                "mid_weight": -2.0,
-                "final_weight": -6.0,
+                "mid_weight": -0.5,
+                "final_weight": -2.0,
             },
         },
     )
