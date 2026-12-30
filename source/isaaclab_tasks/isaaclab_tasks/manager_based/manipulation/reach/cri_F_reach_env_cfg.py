@@ -88,6 +88,7 @@ _ONE_SHOT_UNTIL = _PPO_STEPS_PER_ENV * 4000
 # The filter and the tracking penalties switch together.
 _FILTER_ON_STEP = _PPO_STEPS_PER_ENV * 8000
 # Expert share and BC weight start at fraction_start and lambda_start.
+_FIRST_STEP = _PPO_STEPS_PER_ENV * 6000
 # At this step they become fraction_on and lambda_on.
 _EXPERT_BC_ON_STEP = _PPO_STEPS_PER_ENV * 8000
 # Rollback stays at 1.6 until this step, then jumps to 1.2.
@@ -494,7 +495,7 @@ class CRIFCurriculumCfg:
             "address": "rewards.is_alive.weight",
             "modify_fn": mdp.reward_weight_two_steps,
             "modify_params": {
-                "first_step": _PPO_STEPS_PER_ENV * 6000,
+                "first_step": _FIRST_STEP,
                 "second_step": _FILTER_ON_STEP,
                 "initial_weight": 0.0,
                 "mid_weight": -2.0,
@@ -514,8 +515,8 @@ class CRIFCurriculumCfg:
         params={
             "switch_step": _FILTER_ON_STEP,
             "command_name": "ee_pose",
-            "lambda_start": 1.0,
-            "fraction_start": 1.0,
+            "lambda_start": 0.0,
+            "fraction_start": 0.0,
             "lambda_on": 0.8,
             "fraction_on": 0.4,
         },
