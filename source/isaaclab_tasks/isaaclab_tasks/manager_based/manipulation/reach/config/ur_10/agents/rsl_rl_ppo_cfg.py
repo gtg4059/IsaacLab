@@ -12,10 +12,13 @@ from isaaclab_rl.rsl_rl import (
     RslRlPpoAlgorithmCfg,
 )
 
+# PPO collection length. CRI-F curriculum switch steps use this value.
+NUM_STEPS_PER_ENV = 96
+
 
 @configclass
 class UR10ReachPPORunnerCfg(RslRlOnPolicyRunnerCfg):
-    num_steps_per_env = 48
+    num_steps_per_env = NUM_STEPS_PER_ENV
     max_iterations = 10000000
     save_interval = 500
     experiment_name = "reach_ur10"

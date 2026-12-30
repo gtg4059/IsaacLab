@@ -9,7 +9,7 @@ A reach ends the episode and pays 600. The target is not redrawn inside
 that episode. The next target is the one drawn for the following episode.
 ``is_alive`` is 0 until iteration 6000, then −2, and −6 at ``_FILTER_ON_STEP``.
 
-Until ``48 * 8000`` the sent command is the inverse-dynamics torque of the
+Until ``_FILTER_ON_STEP`` the sent command is the inverse-dynamics torque of the
 policy acceleration, and a raw CRI above 0.96 pays :func:`mdp.ovf_rewind_bonus`.
 After that step the pose-tracking penalties go to 0. The filter curriculum
 is off, so training still sends the unfiltered command. Play turns the
@@ -76,19 +76,24 @@ from isaaclab.utils.assets import ISAAC_NUCLEUS_DIR
 from isaaclab.utils.noise import AdditiveUniformNoiseCfg as Unoise
 
 import isaaclab_tasks.manager_based.manipulation.reach.mdp as mdp
+from isaaclab_tasks.manager_based.manipulation.reach.config.ur_10.agents.rsl_rl_ppo_cfg import (
+    NUM_STEPS_PER_ENV,
+)
 
-# One PPO collection is 48 steps. The raw-CRI penalty switches at this step.
+# One PPO collection. Curriculum switch steps are this times the iteration.
+_PPO_STEPS_PER_ENV = int(NUM_STEPS_PER_ENV)
+# The raw-CRI penalty switches at this step.
 # A reach keeps ending the episode and paying 600 after it.
-_ONE_SHOT_UNTIL = 48 * 4000
+_ONE_SHOT_UNTIL = _PPO_STEPS_PER_ENV * 4000
 # The filter and the tracking penalties switch together.
-_FILTER_ON_STEP = 48 * 8000
+_FILTER_ON_STEP = _PPO_STEPS_PER_ENV * 8000
 # Expert share and BC weight start at fraction_start and lambda_start.
 # At this step they become fraction_on and lambda_on.
-_EXPERT_BC_ON_STEP = 48 * 8000
+_EXPERT_BC_ON_STEP = _PPO_STEPS_PER_ENV * 8000
 # Rollback stays at 1.6 until this step, then jumps to 1.2.
-_OVF_THRESHOLD_STEP = 48 * 12000
+_OVF_THRESHOLD_STEP = _PPO_STEPS_PER_ENV * 12000
 # After the flat lambda_on, the floor becomes 0. The cap stays.
-# _EXPERT_BC_RELEASE_STEP = 48 * 24000
+# _EXPERT_BC_RELEASE_STEP = _PPO_STEPS_PER_ENV * 24000
 
 
 def _deactivate_colliders(prim_path: str, keep_suffixes: tuple[str, ...] = ()) -> int:
@@ -280,7 +285,7 @@ class CRIFRewardsCfg:
     )
     termination_penalty = RewTerm(func=mdp.is_terminated, weight=0.0)
     # −0.1 until _FILTER_ON_STEP, then 0.
-    action_rate = RewTerm(func=mdp.action_rate_l2_clamped, weight=-0.1)
+    action_rate = RewTerm(func=mdp.action_rate_l2_clamped, weight=-0.01)
     # 0 until _FILTER_ON_STEP, then −2. y = 1 only on a 10% step.
     hard_scale_penalty = RewTerm(func=mdp.hard_scale_penalty, weight=0.0)
     dof_acc_l2 = RewTerm(func=mdp.joint_acc_l2, weight=-1.0e-7)
@@ -382,7 +387,7 @@ class CRIFEventCfg:
 
 @configclass
 class CRIFCurriculumCfg:
-    """CRI-F schedule. One iteration is 48 env steps.
+    """CRI-F schedule. One iteration is ``_PPO_STEPS_PER_ENV`` env steps.
 
     A reach ends the episode and pays 600 for the whole run. The target is not
     redrawn inside the episode. At ``_FILTER_ON_STEP`` the pose-tracking
@@ -460,7 +465,7 @@ class CRIFCurriculumCfg:
             "modify_fn": mdp.reward_weight_step_by_step,
             "modify_params": {
                 "switch_step": _FILTER_ON_STEP,
-                "initial_weight": -0.1,
+                "initial_weight": -0.01,
                 "final_weight": 0.0,
             },
         },
@@ -485,7 +490,7 @@ class CRIFCurriculumCfg:
             "address": "rewards.is_alive.weight",
             "modify_fn": mdp.reward_weight_two_steps,
             "modify_params": {
-                "first_step": 48 * 6000,
+                "first_step": _PPO_STEPS_PER_ENV * 6000,
                 "second_step": _FILTER_ON_STEP,
                 "initial_weight": 0.0,
                 "mid_weight": -2.0,
@@ -503,8 +508,8 @@ class CRIFCurriculumCfg:
         params={
             "switch_step": _FILTER_ON_STEP,
             "command_name": "ee_pose",
-            "lambda_start": 0.0,
-            "fraction_start": 0.0,
+            "lambda_start": 1.0,
+            "fraction_start": 1.0,
             "lambda_on": 0.8,
             "fraction_on": 0.4,
         },
@@ -636,7 +641,7 @@ class CRIFReachEnvCfg(ManagerBasedRLEnvCfg):
     curriculum: CRIFCurriculumCfg = CRIFCurriculumCfg()
 
     def __post_init__(self):
-        self.k = 3.2
+        self.k = 1.6
         self.decimation = 1
         self.sim.render_interval = self.decimation
         self.episode_length_s = 10 * self.k
