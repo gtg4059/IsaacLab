@@ -18,8 +18,8 @@ read the expert group.
 When the expert weight is below 1, the loss uses a trajectory only after
 that episode reaches. A timeout drops the episode. Steps of an episode
 that is still running wait until that episode ends. When the expert
-weight is 1, the update keeps only the behavior-cloning loss, drops the
-reward losses, and puts every collected trajectory into that loss.
+weight is 1, every collected trajectory enters the behavior-cloning loss.
+The reward losses stay in the update.
 """
 
 from __future__ import annotations
@@ -46,8 +46,8 @@ def reached_trajectory_step_mask(
     return (step.unsqueeze(1) < pending_len.unsqueeze(0)) & reached.unsqueeze(0)
 
 
-def bc_only_when_lambda_one(lam: float) -> bool:
-    """True when the expert weight is 1 and the update keeps only the BC loss."""
+def all_rollout_bc_when_lambda_one(lam: float) -> bool:
+    """True when the expert weight is 1 and BC uses every collected step."""
     return float(lam) >= 1.0
 
 
@@ -73,11 +73,10 @@ class ExpertPPO(PPO):
         mean_rnd_loss = 0.0 if self.rnd else None
         mean_symmetry_loss = 0.0 if self.symmetry else None
         lam, ratio = self._expert_lambda()
-        if bc_only_when_lambda_one(lam):
+        if all_rollout_bc_when_lambda_one(lam):
             bc_obs = self._all_rollout_bc_obs()
-            bc_steps = 0 if bc_obs is None else int(bc_obs.batch_size[0])
-            return self._update_bc_only(lam, ratio, bc_obs, bc_steps)
-        bc_obs = self._reached_bc_obs()
+        else:
+            bc_obs = self._reached_bc_obs()
         bc_steps = 0 if bc_obs is None else int(bc_obs.batch_size[0])
 
         if self.actor.is_recurrent or self.critic.is_recurrent:
@@ -236,46 +235,6 @@ class ExpertPPO(PPO):
             return 0.0, float("nan")
         return command.refresh_lambda()
 
-    def _update_bc_only(
-        self,
-        lam: float,
-        ratio: float,
-        bc_obs: TensorDict | None,
-        bc_steps: int,
-    ) -> dict[str, float]:
-        """Apply the BC loss on every collected trajectory. Reward losses stay out."""
-        mean_bc_loss = 0.0
-        num_updates = self.num_learning_epochs * self.num_mini_batches
-        for _ in range(num_updates):
-            bc_loss = self._bc_loss_without_ppo_forward(bc_obs)
-            if bc_obs is not None:
-                loss = lam * bc_loss
-                self.optimizer.zero_grad()
-                loss.backward()
-                if self.is_multi_gpu:
-                    self.reduce_parameters()
-                nn.utils.clip_grad_norm_(self.actor.parameters(), self.max_grad_norm)
-                self.optimizer.step()
-            mean_bc_loss += float(bc_loss.detach())
-        mean_bc_loss /= num_updates
-        self.storage.clear()
-        self._bc_ready = []
-        return {
-            "value": 0.0,
-            "surrogate": 0.0,
-            "entropy": 0.0,
-            "expert_bc": mean_bc_loss,
-            "expert_lambda": lam,
-            "expert_ratio": ratio,
-            "expert_bc_steps": float(bc_steps),
-        }
-
-    def _bc_loss_without_ppo_forward(self, bc_obs: TensorDict | None) -> torch.Tensor:
-        if bc_obs is None:
-            return torch.zeros((), device=self.device)
-        self.actor(bc_obs, stochastic_output=True)
-        return self._expert_bc_loss(bc_obs, int(bc_obs.batch_size[0]))
-
     def _gate_expert_bc(self, step_obs: TensorDict, dones: torch.Tensor) -> None:
         """Hold this episode until it reaches or times out."""
         command = self.spline_command
@@ -365,7 +324,7 @@ class ExpertPPO(PPO):
     def _expert_bc_on_reached(self, bc_obs: TensorDict | None, lam: float) -> torch.Tensor:
         if bc_obs is None or lam <= 0.0:
             return self.actor.output_mean.sum() * 0.0
-        # The PPO forward left its own mean. This forward writes the reached-trajectory mean.
+        # The PPO forward left its own mean. This forward writes the BC-batch mean.
         self.actor(bc_obs, stochastic_output=True)
         return self._expert_bc_loss(bc_obs, int(bc_obs.batch_size[0]))
 
