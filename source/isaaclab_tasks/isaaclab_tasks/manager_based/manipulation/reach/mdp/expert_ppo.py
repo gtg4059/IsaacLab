@@ -14,12 +14,17 @@ The path loss is the joint L2 from the one-step predicted pose to the
 nearest spline sample. After the path the hold loss is the joint L2 to
 ``q_reach``. Time stays in the reward. The actor and the critic do not
 read the expert group.
+
+The loss uses a trajectory only after that episode reaches. A timeout
+drops the episode. Steps of an episode that is still running wait until
+that episode ends.
 """
 
 from __future__ import annotations
 
 import torch
 import torch.nn as nn
+from tensordict import TensorDict
 
 from rsl_rl.algorithms.ppo import PPO
 
@@ -31,10 +36,27 @@ from isaaclab_tasks.manager_based.manipulation.reach.mdp.spline_expert import (
 )
 
 
+def reached_trajectory_step_mask(
+    pending_len: torch.Tensor, reached: torch.Tensor, max_steps: int
+) -> torch.Tensor:
+    """True at ``[step, env]`` when that env reached and the step is still pending."""
+    step = torch.arange(max_steps, device=pending_len.device)
+    return (step.unsqueeze(1) < pending_len.unsqueeze(0)) & reached.unsqueeze(0)
+
+
 class ExpertPPO(PPO):
     """PPO update plus the spline command loss, then the reach-angle hold."""
 
     spline_command = None
+
+    def process_env_step(
+        self, obs: TensorDict, rewards: torch.Tensor, dones: torch.Tensor, extras: dict[str, torch.Tensor]
+    ) -> None:
+        """Record the PPO step, then keep the episode for a later reach check."""
+        step_obs = self.transition.observations
+        super().process_env_step(obs, rewards, dones, extras)
+        if step_obs is not None:
+            self._gate_expert_bc(step_obs, dones)
 
     def update(self) -> dict[str, float]:  # noqa: C901
         mean_value_loss = 0.0
@@ -44,6 +66,8 @@ class ExpertPPO(PPO):
         mean_rnd_loss = 0.0 if self.rnd else None
         mean_symmetry_loss = 0.0 if self.symmetry else None
         lam, ratio = self._expert_lambda()
+        bc_obs = self._reached_bc_obs()
+        bc_steps = 0 if bc_obs is None else int(bc_obs.batch_size[0])
 
         if self.actor.is_recurrent or self.critic.is_recurrent:
             generator = self.storage.recurrent_mini_batch_generator(self.num_mini_batches, self.num_learning_epochs)
@@ -115,7 +139,7 @@ class ExpertPPO(PPO):
                 value_loss = (batch.returns - values).pow(2).mean()
 
             loss = surrogate_loss + self.value_loss_coef * value_loss - self.entropy_coef * entropy.mean()
-            bc_loss = self._expert_bc_loss(batch.observations, original_batch_size)
+            bc_loss = self._expert_bc_on_reached(bc_obs, lam)
             if lam > 0.0:
                 loss = loss + lam * bc_loss
 
@@ -178,6 +202,7 @@ class ExpertPPO(PPO):
         if mean_symmetry_loss is not None:
             mean_symmetry_loss /= num_updates
         self.storage.clear()
+        self._bc_ready = []
 
         loss_dict = {
             "value": mean_value_loss,
@@ -186,6 +211,7 @@ class ExpertPPO(PPO):
             "expert_bc": mean_bc_loss,
             "expert_lambda": lam,
             "expert_ratio": ratio,
+            "expert_bc_steps": float(bc_steps),
         }
         if self.rnd:
             loss_dict["rnd"] = mean_rnd_loss
@@ -198,6 +224,92 @@ class ExpertPPO(PPO):
         if command is None:
             return 0.0, float("nan")
         return command.refresh_lambda()
+
+    def _gate_expert_bc(self, step_obs: TensorDict, dones: torch.Tensor) -> None:
+        """Hold this episode until it reaches or times out."""
+        command = self.spline_command
+        if command is None:
+            return
+        self._ensure_bc_buffers(step_obs)
+        self._append_bc_pending(step_obs)
+        reached, timed_out = self._reach_and_timeout(command._env, dones)
+        failed = timed_out | ((dones.to(device=self.device).reshape(-1) > 0) & ~reached)
+        if bool(failed.any()):
+            self._bc_pending_len[failed] = 0
+        if bool(reached.any()):
+            self._flush_reached_trajectory(reached)
+
+    def _ensure_bc_buffers(self, step_obs: TensorDict) -> None:
+        if getattr(self, "_bc_pending", None) is not None:
+            return
+        env = self.spline_command._env
+        max_len = int(env.max_episode_length)
+        num_envs = int(step_obs.batch_size[0])
+        data = {
+            key: torch.zeros(max_len, *value.shape, device=self.device, dtype=value.dtype)
+            for key, value in step_obs.items()
+        }
+        self._bc_pending = TensorDict(data, batch_size=[max_len, num_envs], device=self.device)
+        self._bc_pending_len = torch.zeros(num_envs, device=self.device, dtype=torch.long)
+        self._bc_max_len = max_len
+        self._bc_ready: list[TensorDict] = []
+
+    def _append_bc_pending(self, step_obs: TensorDict) -> None:
+        pending_len = self._bc_pending_len
+        if bool((pending_len >= self._bc_max_len).any()):
+            raise RuntimeError("Expert BC trajectory is longer than the episode.")
+        env_ids = torch.arange(pending_len.shape[0], device=self.device)
+        for key, value in step_obs.items():
+            self._bc_pending[key][pending_len, env_ids] = value.to(device=self.device)
+        self._bc_pending_len = pending_len + 1
+
+    def _reach_and_timeout(self, env, dones: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        done = dones.to(device=self.device).reshape(-1) > 0
+        reached = torch.zeros_like(done)
+        timed_out = torch.zeros_like(done)
+        term = getattr(env, "termination_manager", None)
+        names = getattr(term, "active_terms", None)
+        if term is not None and names is not None and "reach_success" in names:
+            reached = term.get_term("reach_success").to(device=self.device).reshape(-1) & done
+        if term is not None and names is not None and "time_out" in names:
+            timed_out = term.get_term("time_out").to(device=self.device).reshape(-1) & done & ~reached
+        else:
+            timed_out = done & ~reached
+        return reached, timed_out
+
+    def _flush_reached_trajectory(self, reached: torch.Tensor) -> None:
+        max_steps = int(self._bc_pending_len.max().item())
+        if max_steps <= 0:
+            self._bc_pending_len[reached] = 0
+            return
+        valid = reached_trajectory_step_mask(self._bc_pending_len, reached, max_steps).reshape(-1)
+        if not bool(valid.any()):
+            self._bc_pending_len[reached] = 0
+            return
+        num_envs = int(self._bc_pending_len.shape[0])
+        data = {}
+        for key, value in self._bc_pending.items():
+            flat = value[:max_steps].reshape(max_steps * num_envs, *value.shape[2:])
+            data[key] = flat[valid]
+        self._bc_ready.append(TensorDict(data, batch_size=[int(valid.sum().item())], device=self.device))
+        self._bc_pending_len[reached] = 0
+
+    def _reached_bc_obs(self) -> TensorDict | None:
+        ready = getattr(self, "_bc_ready", None)
+        if not ready:
+            return None
+        if len(ready) == 1:
+            return ready[0]
+        data = {key: torch.cat([chunk[key] for chunk in ready], dim=0) for key in ready[0].keys()}
+        count = int(data[next(iter(data))].shape[0])
+        return TensorDict(data, batch_size=[count], device=self.device)
+
+    def _expert_bc_on_reached(self, bc_obs: TensorDict | None, lam: float) -> torch.Tensor:
+        if bc_obs is None or lam <= 0.0:
+            return self.actor.output_mean.sum() * 0.0
+        # The PPO forward left its own mean. This forward writes the reached-trajectory mean.
+        self.actor(bc_obs, stochastic_output=True)
+        return self._expert_bc_loss(bc_obs, int(bc_obs.batch_size[0]))
 
     def _expert_bc_loss(self, observations, original_batch_size: int) -> torch.Tensor:
         expert = observations.get("expert") if hasattr(observations, "get") else None

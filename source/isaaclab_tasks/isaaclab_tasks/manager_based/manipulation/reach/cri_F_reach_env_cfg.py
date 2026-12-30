@@ -399,7 +399,9 @@ class CRIFCurriculumCfg:
     At ``_FILTER_ON_STEP`` ``expert_fraction`` is ``fraction_on`` and the
     loss weight is ``lambda_on``. The expert command follows the c-spline
     sample, the mask stays on until the episode resets, and each path has
-    the same weight. The angle target is one sample ahead of the floor
+    the same weight. The behavior-cloning loss uses only trajectories
+    that reach. A timeout drops that episode.
+    The angle target is one sample ahead of the floor
     sample. A late arm keeps that same floor-plus-one angle. On both
     plants the path loss matches ``q``.
     The path loss is the joint L2 from the one-step predicted pose to the
