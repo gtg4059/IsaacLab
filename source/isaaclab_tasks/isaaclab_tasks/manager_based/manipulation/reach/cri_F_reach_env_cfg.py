@@ -398,10 +398,11 @@ class CRIFCurriculumCfg:
     share is ``fraction_start`` and the loss weight is ``lambda_start``.
     At ``_FILTER_ON_STEP`` ``expert_fraction`` is ``fraction_on`` and the
     loss weight is ``lambda_on``. While that weight is 1 the update keeps
-    only the behavior-cloning loss. The expert command follows the c-spline
+    only the behavior-cloning loss, and every collected trajectory enters
+    that loss. The expert command follows the c-spline
     sample, the mask stays on until the episode resets, and each path has
-    the same weight. The behavior-cloning loss uses only trajectories
-    that reach. A timeout drops that episode.
+    the same weight. Below weight 1 the behavior-cloning loss uses only
+    trajectories that reach. A timeout drops that episode.
     The angle target is one sample ahead of the floor
     sample. A late arm keeps that same floor-plus-one angle. On both
     plants the path loss matches ``q``.
@@ -504,6 +505,7 @@ class CRIFCurriculumCfg:
     # Share and weight start at ``fraction_start`` and ``lambda_start``.
     # At the filter step they become ``fraction_on`` and ``lambda_on``.
     # ``lambda_start`` 1 keeps only the BC loss. Reward losses stay off.
+    # That BC loss uses every collected trajectory.
     # A live share follows the next c-spline sample on every control step.
     # Listed before the release so a later step can drop the floor after
     # this term writes the weight.

@@ -516,7 +516,8 @@ class expert_bc_enable_curriculum(ManagerTermBase):
     step and after, both lambdas are ``lambda_on`` and the share is
     ``fraction_on``. A live share follows the next c-spline sample and
     balances the path weight. The reach-time schedule cannot move the
-    weight. ExpertPPO keeps only the BC loss while that weight is 1.
+    weight. ExpertPPO keeps only the BC loss while that weight is 1,
+    and that loss then uses every collected trajectory.
     ``expert_bc_release_curriculum`` is the later term in the same
     pass: it may set the floor back to 0 after this write. A resumed run
     applies the same step through ``common_step_counter``. The spline table

@@ -15,10 +15,11 @@ nearest spline sample. After the path the hold loss is the joint L2 to
 ``q_reach``. Time stays in the reward. The actor and the critic do not
 read the expert group.
 
-The loss uses a trajectory only after that episode reaches. A timeout
-drops the episode. Steps of an episode that is still running wait until
-that episode ends. When the expert weight is 1, the update keeps only
-that behavior-cloning loss and drops the reward losses.
+When the expert weight is below 1, the loss uses a trajectory only after
+that episode reaches. A timeout drops the episode. Steps of an episode
+that is still running wait until that episode ends. When the expert
+weight is 1, the update keeps only the behavior-cloning loss, drops the
+reward losses, and puts every collected trajectory into that loss.
 """
 
 from __future__ import annotations
@@ -72,10 +73,12 @@ class ExpertPPO(PPO):
         mean_rnd_loss = 0.0 if self.rnd else None
         mean_symmetry_loss = 0.0 if self.symmetry else None
         lam, ratio = self._expert_lambda()
+        if bc_only_when_lambda_one(lam):
+            bc_obs = self._all_rollout_bc_obs()
+            bc_steps = 0 if bc_obs is None else int(bc_obs.batch_size[0])
+            return self._update_bc_only(lam, ratio, bc_obs, bc_steps)
         bc_obs = self._reached_bc_obs()
         bc_steps = 0 if bc_obs is None else int(bc_obs.batch_size[0])
-        if bc_only_when_lambda_one(lam):
-            return self._update_bc_only(lam, ratio, bc_obs, bc_steps)
 
         if self.actor.is_recurrent or self.critic.is_recurrent:
             generator = self.storage.recurrent_mini_batch_generator(self.num_mini_batches, self.num_learning_epochs)
@@ -240,7 +243,7 @@ class ExpertPPO(PPO):
         bc_obs: TensorDict | None,
         bc_steps: int,
     ) -> dict[str, float]:
-        """Apply only the reached-trajectory BC loss. Reward losses stay out."""
+        """Apply the BC loss on every collected trajectory. Reward losses stay out."""
         mean_bc_loss = 0.0
         num_updates = self.num_learning_epochs * self.num_mini_batches
         for _ in range(num_updates):
@@ -341,6 +344,13 @@ class ExpertPPO(PPO):
             data[key] = flat[valid]
         self._bc_ready.append(TensorDict(data, batch_size=[int(valid.sum().item())], device=self.device))
         self._bc_pending_len[reached] = 0
+
+    def _all_rollout_bc_obs(self) -> TensorDict | None:
+        """Every step in this collection, including timeout and unfinished episodes."""
+        observations = getattr(self.storage, "observations", None)
+        if observations is None:
+            return None
+        return observations.flatten(0, 1)
 
     def _reached_bc_obs(self) -> TensorDict | None:
         ready = getattr(self, "_bc_ready", None)

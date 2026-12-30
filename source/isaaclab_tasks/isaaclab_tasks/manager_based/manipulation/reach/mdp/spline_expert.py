@@ -20,8 +20,10 @@ when that pose is within ``expert_match_limit`` and closer. The angle
 target is one sample ahead of the floor sample. Table ``qd``, ``qdd``,
 and ``tau`` keep the next-sample index. A late arm keeps that same
 floor-plus-one angle. The mask stays on until the episode resets. ExpertPPO
-computes the behavior-cloning loss only on trajectories that reach.
-A timeout drops that episode. Past the last
+computes the behavior-cloning loss only on trajectories that reach,
+except when the expert weight is 1. Then every collected trajectory
+enters that loss. A timeout drops that episode from the reached-only
+loss. Past the last
 command, the target is ``q_reach``, the joint angle at the end of the
 path. ``qd = 0`` only after the arm is at ``q_reach``.
 A rollback to the spawn pose selects sample 0 again.
