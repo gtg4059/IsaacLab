@@ -232,7 +232,7 @@ class CRIFCommandsCfg:
         body_name=MISSING,
         origin_body_name=MISSING,
         debug_vis=False,
-        resampling_time_range=(48, 48),
+        resampling_time_range=(_PPO_STEPS_PER_ENV, _PPO_STEPS_PER_ENV),
         # The timer is longer than the episode, so it never redraws mid-episode.
         # A reach ends the episode. The target is not redrawn while the arm stays.
         keep_command_until_success=True,
