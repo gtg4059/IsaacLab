@@ -255,8 +255,10 @@ class ExpertPPO(PPO):
         env = self.spline_command._env
         max_len = int(env.max_episode_length)
         num_envs = int(step_obs.batch_size[0])
+        # Collection runs under inference_mode. clone() turns those zeros into
+        # normal tensors so the later BC backward can save them.
         data = {
-            key: torch.zeros(max_len, *value.shape, device=self.device, dtype=value.dtype)
+            key: torch.zeros(max_len, *value.shape, device=self.device, dtype=value.dtype).clone()
             for key, value in step_obs.items()
         }
         self._bc_pending = TensorDict(data, batch_size=[max_len, num_envs], device=self.device)
@@ -324,6 +326,9 @@ class ExpertPPO(PPO):
     def _expert_bc_on_reached(self, bc_obs: TensorDict | None, lam: float) -> torch.Tensor:
         if bc_obs is None or lam <= 0.0:
             return self.actor.output_mean.sum() * 0.0
+        # Reached trajectories and a lambda-1 rollout can still be inference
+        # tensors. Clone before the actor forward and the BC loss.
+        bc_obs = bc_obs.clone()
         # The PPO forward left its own mean. This forward writes the BC-batch mean.
         self.actor(bc_obs, stochastic_output=True)
         return self._expert_bc_loss(bc_obs, int(bc_obs.batch_size[0]))
@@ -362,6 +367,8 @@ class ExpertPPO(PPO):
             qd_end = qd + qdd_cmd * dt
         limit = getattr(command, "_expert_speed_limit", None)
         if isinstance(limit, torch.Tensor):
+            # The first scale check runs in the collection inference_mode.
+            limit = limit.detach().clone()
             qd_end = torch.maximum(torch.minimum(qd_end, limit), -limit)
             qdd_cmd = (qd_end - qd) / dt
         q_pred = q + qd_end * dt

@@ -515,8 +515,8 @@ class CRIFCurriculumCfg:
         params={
             "switch_step": _FILTER_ON_STEP,
             "command_name": "ee_pose",
-            "lambda_start": 0.0,
-            "fraction_start": 0.0,
+            "lambda_start": 0.2,
+            "fraction_start": 0.2,
             "lambda_on": 0.8,
             "fraction_on": 0.4,
         },
