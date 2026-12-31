@@ -412,20 +412,20 @@ class CRIFCurriculumCfg:
     """
 
     # −0.02 until iteration 4000, then −1.
-    ovf_rewind_bonus_weight = CurrTerm(
-        func=mdp.modify_term_cfg,
-        params={
-            "address": "rewards.ovf_rewind_bonus.weight",
-            "modify_fn": mdp.reward_weight_two_steps,
-            "modify_params": {
-                "first_step": _ONE_SHOT_UNTIL,
-                "second_step": _FILTER_ON_STEP,
-                "initial_weight": -0.02,
-                "mid_weight": -0.2,
-                "final_weight": -0.2,
-            },
-        },
-    )
+    # ovf_rewind_bonus_weight = CurrTerm(
+    #     func=mdp.modify_term_cfg,
+    #     params={
+    #         "address": "rewards.ovf_rewind_bonus.weight",
+    #         "modify_fn": mdp.reward_weight_two_steps,
+    #         "modify_params": {
+    #             "first_step": _ONE_SHOT_UNTIL,
+    #             "second_step": _FILTER_ON_STEP,
+    #             "initial_weight": -0.02,
+    #             "mid_weight": -0.2,
+    #             "final_weight": -0.2,
+    #         },
+    #     },
+    # )
     # cri_filter_enabled = CurrTerm(
     #     func=mdp.modify_term_cfg,
     #     params={
