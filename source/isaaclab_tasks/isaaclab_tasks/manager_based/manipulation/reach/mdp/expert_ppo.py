@@ -8,12 +8,16 @@
 The expert group carries the current arm state, the path targets
 ``q``, ``qd``, ``qdd``, ``tau``, a mask, a hold flag, the
 inverse-dynamics mass and bias, the leaked delayed-angle integral,
-the path index, and the angle-target sample. On both plants the path
-loss matches the joint angle ``q``.
+the path index, the angle-target sample, the episode elapsed time, and
+the spline duration. On both plants the path loss matches the joint
+angle ``q``.
 The path loss is the joint L2 from the one-step predicted pose to the
 nearest spline sample. After the path the hold loss is the joint L2 to
-``q_reach``. Time stays in the reward. The actor and the critic do not
-read the expert group.
+``q_reach``. The time loss is the path-progress lag of that predicted
+pose behind a clock that runs at ``TIME_SCALE`` of the spline duration.
+The lag is multiplied by ``TIME_GAIN`` so a short-path delay pays more
+than the ``is_alive`` cost of the same seconds. The actor and the critic
+do not read the expert group.
 
 When the expert weight is below 1, the loss uses a trajectory only after
 that episode reaches. A timeout drops the episode. Steps of an episode
@@ -31,11 +35,22 @@ from tensordict import TensorDict
 from rsl_rl.algorithms.ppo import PPO
 
 from isaaclab_tasks.manager_based.manipulation.reach.mdp.spline_expert import (
+    EXPERT_ELAPSED_INDEX,
     EXPERT_HOLD_INDEX,
     EXPERT_MASK_INDEX,
     EXPERT_OBS_WIDTH,
     EXPERT_PATH_INDEX,
+    EXPERT_SPLINE_TIME_INDEX,
 )
+
+# Clock faster than the spline. 0.85 asks the pose to finish in 85% of spline time.
+TIME_SCALE = 0.85
+# Softmax temperature of path progress, in rad.
+TIME_PROGRESS_TAU = 0.08
+# Short-path delay on 16-33-57 / 18000: ratio 1.967, delay 2.519 s, is_alive 5.04.
+# A pose that is still at progress 0.5 when the fast clock is at 1.0 pays TIME_GAIN * 0.5.
+# 16 * 0.5 = 8, above that is_alive cost.
+TIME_GAIN = 16.0
 
 
 def reached_trajectory_step_mask(
@@ -70,6 +85,8 @@ class ExpertPPO(PPO):
         mean_surrogate_loss = 0.0
         mean_entropy = 0.0
         mean_bc_loss = 0.0
+        mean_bc_path = 0.0
+        mean_bc_time = 0.0
         mean_rnd_loss = 0.0 if self.rnd else None
         mean_symmetry_loss = 0.0 if self.symmetry else None
         lam, ratio = self._expert_lambda()
@@ -197,6 +214,8 @@ class ExpertPPO(PPO):
             mean_surrogate_loss += surrogate_loss.item()
             mean_entropy += entropy.mean().item()
             mean_bc_loss += float(bc_loss.detach())
+            mean_bc_path += float(getattr(self, "_last_bc_path", 0.0))
+            mean_bc_time += float(getattr(self, "_last_bc_time", 0.0))
             if mean_rnd_loss is not None:
                 mean_rnd_loss += rnd_loss.item()
             if mean_symmetry_loss is not None:
@@ -207,6 +226,8 @@ class ExpertPPO(PPO):
         mean_surrogate_loss /= num_updates
         mean_entropy /= num_updates
         mean_bc_loss /= num_updates
+        mean_bc_path /= num_updates
+        mean_bc_time /= num_updates
         if mean_rnd_loss is not None:
             mean_rnd_loss /= num_updates
         if mean_symmetry_loss is not None:
@@ -219,6 +240,8 @@ class ExpertPPO(PPO):
             "surrogate": mean_surrogate_loss,
             "entropy": mean_entropy,
             "expert_bc": mean_bc_loss,
+            "expert_bc_path": mean_bc_path,
+            "expert_bc_time": mean_bc_time,
             "expert_lambda": lam,
             "expert_ratio": ratio,
             "expert_bc_steps": float(bc_steps),
@@ -373,10 +396,17 @@ class ExpertPPO(PPO):
             qdd_cmd = (qd_end - qd) / dt
         q_pred = q + qd_end * dt
         q_err = _path_angle_loss(command, q_pred, path, hold)
-        per_env = q_err
+        elapsed = expert[:, EXPERT_ELAPSED_INDEX].detach()
+        spline_time = expert[:, EXPERT_SPLINE_TIME_INDEX].detach()
+        t_err = _path_time_loss(command, q_pred, path, elapsed, spline_time, dt)
+        per_env = q_err + t_err
         weight = mask.sum()
         if float(weight) <= 0.0:
+            self._last_bc_path = 0.0
+            self._last_bc_time = 0.0
             return per_env.sum() * 0.0
+        self._last_bc_path = float(((q_err * mask).sum() / weight).detach())
+        self._last_bc_time = float(((t_err * mask).sum() / weight).detach())
         return (per_env * mask).sum() / weight
 
 
@@ -395,3 +425,42 @@ def _path_angle_loss(
     hold_on = hold > 0.5
     reach_dist = torch.linalg.norm(q_pred - command._q_reach[path_safe], dim=-1)
     return torch.where(hold_on, reach_dist, nearest_dist)
+
+
+def _soft_path_progress(command, q_pred: torch.Tensor, path: torch.Tensor, length: torch.Tensor) -> torch.Tensor:
+    """Differentiable path progress of ``q_pred``, from 0 at the start to 1 at the end."""
+    sample = torch.arange(command._q.shape[1], device=q_pred.device, dtype=q_pred.dtype)
+    valid = sample.unsqueeze(0) <= length.unsqueeze(1).to(dtype=q_pred.dtype)
+    dist = torch.linalg.norm(command._q[path] - q_pred.unsqueeze(1), dim=-1)
+    logits = -dist / TIME_PROGRESS_TAU
+    logits = torch.where(valid, logits, torch.full_like(logits, -1.0e9))
+    weight = torch.softmax(logits, dim=-1)
+    index = (weight * sample.unsqueeze(0)).sum(dim=-1)
+    return index / length.to(dtype=q_pred.dtype).clamp(min=1)
+
+
+def _path_time_loss(
+    command,
+    q_pred: torch.Tensor,
+    path: torch.Tensor,
+    elapsed: torch.Tensor,
+    spline_time: torch.Tensor,
+    dt: float,
+) -> torch.Tensor:
+    """Lag of predicted path progress behind a clock faster than the spline.
+
+    ``TIME_SCALE`` 0.85 puts the clock at the path end after 85% of the
+    spline duration. ``TIME_GAIN`` 16 makes a lag of 0.5 pay 8, above the
+    ``is_alive`` cost 5.04 of the 18000 short-path delay.
+    """
+    if getattr(command, "_actions", None) is None:
+        return q_pred.sum(dim=-1) * 0.0
+    path_safe = path.clamp(min=0)
+    length = command._lengths[path_safe]
+    progress = _soft_path_progress(command, q_pred, path_safe, length)
+    clock_time = (elapsed + float(dt)).clamp(min=0.0)
+    target = clock_time / (TIME_SCALE * spline_time.clamp(min=1.0e-6))
+    target = target.clamp(min=0.0, max=1.0)
+    lag = (target - progress).clamp(min=0.0)
+    late = (path >= 0) & (spline_time > 0.0)
+    return torch.where(late, TIME_GAIN * lag, torch.zeros_like(lag))

@@ -10,8 +10,8 @@ start and set the target to that spline's end pose. Timeout and OVF keep
 the target and put the arm back at that start. The expert observation
 carries the current state, the path targets, the inverse-dynamics mass
 and bias, a mask, a hold flag, the leaked accumulation of the delayed
-angle gap, the path index, and the angle-target sample. The actor does
-not read that group.
+angle gap, the path index, the angle-target sample, the episode elapsed
+time, and the spline duration. The actor does not read that group.
 
 Until ``expert_closed_loop`` is set, the command is the sample at the
 wall-clock step. After that, each control step takes the next sample. A
@@ -30,13 +30,16 @@ A rollback to the spawn pose selects sample 0 again.
 The mask value is ``1 / path length`` so each path has the same weight in
 the behavior-cloning average. The behavior-cloning loss is the joint L2
 from the one-step predicted pose to the nearest spline sample. Hold uses
-the joint L2 to ``q_reach``.
+the joint L2 to ``q_reach``. The same loss adds a time term: the
+one-step predicted pose's path progress is compared with a clock that
+runs faster than the spline, and a late pose pays that lag times a gain
+large enough to exceed the ``is_alive`` cost of the same delay.
 
 The expert vector is current ``q``, current ``qd``, target ``q``, target
 ``qd``, target ``qdd``, target ``tau``, the mask, a hold flag, the
 joint-block mass matrix, the Coriolis-plus-gravity bias, the leaked
-accumulation of the delayed angle gap, the path index, and the
-angle-target sample.
+accumulation of the delayed angle gap, the path index, the
+angle-target sample, the episode elapsed time, and the spline duration.
 """
 
 from __future__ import annotations
@@ -65,7 +68,7 @@ _ARM_JOINTS = (
     "wrist_2_joint",
     "wrist_3_joint",
 )
-EXPERT_OBS_WIDTH = 83
+EXPERT_OBS_WIDTH = 85
 EXPERT_MASK_INDEX = 36
 EXPERT_HOLD_INDEX = 37
 EXPERT_MASS_INDEX = 38
@@ -73,6 +76,8 @@ EXPERT_BIAS_INDEX = 74
 EXPERT_INTEGRAL_INDEX = 80
 EXPERT_PATH_INDEX = 81
 EXPERT_TARGET_INDEX = 82
+EXPERT_ELAPSED_INDEX = 83
+EXPERT_SPLINE_TIME_INDEX = 84
 
 
 class SplineExpertPoseCommand(UniformPoseTrigCommand):
@@ -177,7 +182,7 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
         self.spline_step[active] += 1
 
     def pack_expert_obs(self) -> torch.Tensor:
-        """Current state, path targets, inverse dynamics, mask, hold, delayed integral, path, and target sample. Shape ``(num_envs, 83)``."""
+        """Current state, path targets, inverse dynamics, mask, hold, delayed integral, path, target sample, elapsed time, and spline duration. Shape ``(num_envs, 85)``."""
         out = torch.zeros(self.num_envs, EXPERT_OBS_WIDTH, device=self.device)
         if self._actions is None:
             return out
@@ -213,6 +218,9 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
         lag = delayed_angle_gap(q_now, packed[0], nearest, packed[6], packed[5])
         out[env_ids, EXPERT_TARGET_INDEX] = packed[6].to(dtype=out.dtype)
         dt = float(self._step_dt)
+        elapsed = self._env.episode_length_buf[env_ids].to(dtype=out.dtype) * dt
+        out[env_ids, EXPERT_ELAPSED_INDEX] = elapsed
+        out[env_ids, EXPERT_SPLINE_TIME_INDEX] = self._times[path]
         leaked = ANGLE_I_LEAK * self.angle_integral[env_ids] + lag * dt
         self.angle_integral[env_ids] = leaked.clamp(max=ANGLE_I_MAX)
         self.angle_integral[~active] = 0.0
@@ -557,7 +565,7 @@ def select_time_aligned_sample(
 
 
 def spline_expert_target(env: ManagerBasedEnv, command_name: str = "ee_pose") -> torch.Tensor:
-    """Expert state, path targets, inverse dynamics, mask, hold, delayed angle integral, path, and target sample. Zeros when this command has no spline table."""
+    """Expert state, path targets, inverse dynamics, mask, hold, delayed angle integral, path, target sample, elapsed time, and spline duration. Zeros when this command has no spline table."""
     term = env.command_manager.get_term(command_name)
     pack = getattr(term, "pack_expert_obs", None)
     if pack is None:

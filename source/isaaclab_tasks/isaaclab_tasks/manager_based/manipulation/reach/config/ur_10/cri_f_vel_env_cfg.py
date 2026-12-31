@@ -13,6 +13,8 @@ target is one sample ahead of the floor sample. A late arm keeps that
 same floor-plus-one angle.
 The path loss is the joint L2 from the one-step predicted pose to the
 nearest spline sample. After the path the loss holds ``q_reach``.
+The time loss is the path-progress lag behind a clock faster than the
+spline, times a gain that exceeds the ``is_alive`` cost of that delay.
 """
 
 from isaaclab.utils import configclass
@@ -56,7 +58,8 @@ class UR10CRIFVelReachEnvCfg(UR10CRIFReachEnvCfg):
         # target is one sample ahead of the floor sample. A late arm keeps
         # that same floor-plus-one angle. The path loss is the joint L2
         # from the one-step predicted pose to the nearest spline sample.
-        # After the path the loss holds q_reach.
+        # After the path the loss holds q_reach. The time loss is the
+        # path-progress lag behind a clock faster than the spline.
         self.commands.ee_pose.expert_fraction = 0.2
 
 

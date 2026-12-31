@@ -210,7 +210,7 @@ class CRIFObservationsCfg:
 
     @configclass
     class ExpertCfg(ObsGroup):
-        """Current state, spline targets, inverse dynamics, mask, hold, delayed angle integral, path, and target sample. The actor does not read this group."""
+        """Current state, spline targets, inverse dynamics, mask, hold, delayed angle integral, path, target sample, elapsed time, and spline duration. The actor does not read this group."""
 
         target = ObsTerm(func=mdp.spline_expert_target, params={"command_name": "ee_pose"})
 
@@ -409,6 +409,8 @@ class CRIFCurriculumCfg:
     plants the path loss matches ``q``.
     The path loss is the joint L2 from the one-step predicted pose to the
     nearest spline sample. After the path the loss holds ``q_reach``.
+    The time loss is the path-progress lag behind a clock faster than the
+    spline, times a gain that exceeds the ``is_alive`` cost of that delay.
     """
 
     # −0.02 until iteration 4000, then −1.

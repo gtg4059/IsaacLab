@@ -34,7 +34,7 @@ class UR10ReachPPORunnerCfg(RslRlOnPolicyRunnerCfg):
     lr_switch_schedule: str = "fixed"
     
     policy = RslRlPpoActorCriticCfg(
-        init_noise_std=0.1,
+        init_noise_std=0.05,
         actor_hidden_dims=[1024, 512, 256, 128],
         critic_hidden_dims=[1024, 512, 256, 128],
         activation="elu",
