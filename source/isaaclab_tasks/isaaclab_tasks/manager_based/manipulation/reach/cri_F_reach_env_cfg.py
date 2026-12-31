@@ -87,14 +87,14 @@ _PPO_STEPS_PER_ENV = int(NUM_STEPS_PER_ENV)
 # The raw-CRI penalty switches at this step.
 # A reach keeps ending the episode after it. The success bonus goes to 0
 # at _FILTER_ON_STEP, which is this same step.
-_ONE_SHOT_UNTIL = _PPO_STEPS_PER_ENV * 4000
+_ONE_SHOT_UNTIL = _PPO_STEPS_PER_ENV * 6000
 # The filter, the tracking penalties, the success bonus, and the timeout
 # penalty switch together.
-_FILTER_ON_STEP = _PPO_STEPS_PER_ENV * 4000
+_FILTER_ON_STEP = _PPO_STEPS_PER_ENV * 6000
 # Expert share and BC weight start at fraction_start and lambda_start.
-_FIRST_STEP = _PPO_STEPS_PER_ENV * 3000
+_FIRST_STEP = _PPO_STEPS_PER_ENV * 6000
 # At this step they become fraction_on and lambda_on.
-_EXPERT_BC_ON_STEP = _PPO_STEPS_PER_ENV * 4000
+_EXPERT_BC_ON_STEP = _PPO_STEPS_PER_ENV * 6000
 # After the flat lambda_on, the floor becomes 0. The cap stays.
 # _EXPERT_BC_RELEASE_STEP = _PPO_STEPS_PER_ENV * 24000
 
