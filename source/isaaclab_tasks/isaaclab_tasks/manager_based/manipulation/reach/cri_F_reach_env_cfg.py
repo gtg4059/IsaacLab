@@ -5,7 +5,8 @@
 
 """Shared CRI-F reach. Robot, EE body, and arm joints live in the robot configs.
 
-A reach ends the episode and pays 600. The target is not redrawn inside
+A reach ends the episode and pays 600 until ``_FILTER_ON_STEP``. At that
+step the success bonus goes to 0. The target is not redrawn inside
 that episode. The next target is the one drawn for the following episode.
 ``is_alive`` is 0 until iteration 6000, then −2, and −6 at ``_FILTER_ON_STEP``.
 
@@ -83,9 +84,10 @@ from isaaclab_tasks.manager_based.manipulation.reach.config.ur_10.agents.rsl_rl_
 # One PPO collection. Curriculum switch steps are this times the iteration.
 _PPO_STEPS_PER_ENV = int(NUM_STEPS_PER_ENV)
 # The raw-CRI penalty switches at this step.
-# A reach keeps ending the episode and paying 600 after it.
+# A reach keeps ending the episode after it. The success bonus goes to 0
+# at _FILTER_ON_STEP, which is this same step.
 _ONE_SHOT_UNTIL = _PPO_STEPS_PER_ENV * 4000
-# The filter and the tracking penalties switch together.
+# The filter, the tracking penalties, and the success bonus switch together.
 _FILTER_ON_STEP = _PPO_STEPS_PER_ENV * 4000
 # Expert share and BC weight start at fraction_start and lambda_start.
 _FIRST_STEP = _PPO_STEPS_PER_ENV * 3000
@@ -261,7 +263,7 @@ class CRIFActionsCfg:
 class CRIFRewardsCfg:
     """CRI-F rewards. Tracking stays until the filter turns on.
 
-    A reach that resets the episode pays 600.
+    A reach that resets the episode pays 600 until ``_FILTER_ON_STEP``.
     """
 
     end_effector_position_tracking = RewTerm(
@@ -296,11 +298,14 @@ class CRIFRewardsCfg:
     )
     clean_attempt_time = RewTerm(func=mdp.clean_attempt_time_bonus, weight=0.0)
     # One-shot +1 on the arrival step. weight * dt is the paid bonus.
-    # That arrival resets the episode and pays 600. Staying in the gate does
-    # not keep paying.
+    # That arrival resets the episode and pays 600 until _FILTER_ON_STEP.
+    # Then the curriculum sets the weight to 0. Staying in the gate does
+    # not keep paying. The term still runs at weight 0 so the success
+    # gate and the arrival logs stay live.
     reach_success_bonus = RewTerm(
         func=mdp.ReachSuccessCriteria,
         weight=600.0,
+        run_at_zero_weight=True,
         params={
             "command_name": "ee_pose",
             "asset_cfg": SceneEntityCfg("robot", body_names="ee_link"),
@@ -388,7 +393,8 @@ class CRIFEventCfg:
 class CRIFCurriculumCfg:
     """CRI-F schedule. One iteration is ``_PPO_STEPS_PER_ENV`` env steps.
 
-    A reach ends the episode and pays 600 for the whole run. The target is not
+    A reach ends the episode and pays 600 until ``_FILTER_ON_STEP``. At that
+    step the success bonus goes to 0. The target is not
     redrawn inside the episode. At ``_FILTER_ON_STEP`` the pose-tracking
     penalties go to 0. ``action_rate`` goes to 0, and a 10% step pays −2
     once the filter is on. ``ovf_rewind_bonus`` is −0.02, then −1.
@@ -438,6 +444,19 @@ class CRIFCurriculumCfg:
     #         },
     #     },
     # )
+    # 600 until _FILTER_ON_STEP, then 0. Same step as the tracking penalties.
+    reach_success_bonus_weight = CurrTerm(
+        func=mdp.modify_term_cfg,
+        params={
+            "address": "rewards.reach_success_bonus.weight",
+            "modify_fn": mdp.reward_weight_step_by_step,
+            "modify_params": {
+                "switch_step": _FILTER_ON_STEP,
+                "initial_weight": 600.0,
+                "final_weight": 0.0,
+            },
+        },
+    )
     # Same step as cri_filter_enabled.
     end_effector_position_tracking_weight = CurrTerm(
         func=mdp.modify_term_cfg,
@@ -497,7 +516,7 @@ class CRIFCurriculumCfg:
             "modify_params": {
                 "first_step": _FIRST_STEP,
                 "second_step": _FILTER_ON_STEP,
-                "initial_weight": 0.0,
+                "initial_weight": -0.5,
                 "mid_weight": -0.5,
                 "final_weight": -2.0,
             },
@@ -614,8 +633,8 @@ def apply_cri_f_play(cfg) -> None:
     That forward is AtMotionState at ``q + qd_end * dt`` of the
     scaled command. Play sends that command only when the forward is at or under
     0.96, and otherwise forwards 0.1 of the end velocity. Training still sends
-    0.1 and does not recompute. A reach still ends the episode and pays 600,
-    and the target is not redrawn.
+    0.1 and does not recompute. A reach still ends the episode. Play starts
+    at step 0, so the success bonus stays 600, and the target is not redrawn.
     """
     cfg.actions.arm_action.filter_enabled = True
     cfg.actions.arm_action.hard_scale_check = True
