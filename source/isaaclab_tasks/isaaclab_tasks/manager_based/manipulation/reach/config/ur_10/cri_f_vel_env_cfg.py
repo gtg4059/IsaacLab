@@ -16,7 +16,8 @@ nearest spline sample. After the path the loss holds ``q_reach``.
 The time loss is the path-progress lag behind a clock faster than the
 spline, times a gain that exceeds the ``is_alive`` cost of that delay.
 The clock is episode elapsed time, so rollback seconds stay in that lag.
-A timeout still enters the time loss.
+A timeout still enters the time loss. From ``_FILTER_ON_STEP``, a horizon
+timeout that never reached also pays the −200 timeout penalty.
 """
 
 from isaaclab.utils import configclass

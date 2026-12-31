@@ -6,7 +6,8 @@
 """Shared CRI-F reach. Robot, EE body, and arm joints live in the robot configs.
 
 A reach ends the episode and pays 600 until ``_FILTER_ON_STEP``. At that
-step the success bonus goes to 0. The target is not redrawn inside
+step the success bonus goes to 0, and a horizon timeout that never reached
+starts paying −200. The target is not redrawn inside
 that episode. The next target is the one drawn for the following episode.
 ``is_alive`` is 0 until iteration 6000, then −2, and −6 at ``_FILTER_ON_STEP``.
 
@@ -87,7 +88,8 @@ _PPO_STEPS_PER_ENV = int(NUM_STEPS_PER_ENV)
 # A reach keeps ending the episode after it. The success bonus goes to 0
 # at _FILTER_ON_STEP, which is this same step.
 _ONE_SHOT_UNTIL = _PPO_STEPS_PER_ENV * 4000
-# The filter, the tracking penalties, and the success bonus switch together.
+# The filter, the tracking penalties, the success bonus, and the timeout
+# penalty switch together.
 _FILTER_ON_STEP = _PPO_STEPS_PER_ENV * 4000
 # Expert share and BC weight start at fraction_start and lambda_start.
 _FIRST_STEP = _PPO_STEPS_PER_ENV * 3000
@@ -264,6 +266,7 @@ class CRIFRewardsCfg:
     """CRI-F rewards. Tracking stays until the filter turns on.
 
     A reach that resets the episode pays 600 until ``_FILTER_ON_STEP``.
+    At that step the timeout-without-reach penalty goes from 0 to −200.
     """
 
     end_effector_position_tracking = RewTerm(
@@ -315,6 +318,16 @@ class CRIFRewardsCfg:
             "max_ang_vel": 0.2,
             "hold_square_max": 1,
         },
+    )
+    # One-shot −1 on a horizon timeout that never reached. weight * dt is
+    # the paid penalty. 0 until _FILTER_ON_STEP, then −200, the same step
+    # the success bonus goes to 0. The term still runs at weight 0 so a
+    # reach on the timeout step is not marked as a miss.
+    timeout_no_reach = RewTerm(
+        func=mdp.timeout_no_reach_penalty,
+        weight=0.0,
+        run_at_zero_weight=True,
+        params={"reward_term_name": "reach_success_bonus"},
     )
 
 
@@ -394,7 +407,8 @@ class CRIFCurriculumCfg:
     """CRI-F schedule. One iteration is ``_PPO_STEPS_PER_ENV`` env steps.
 
     A reach ends the episode and pays 600 until ``_FILTER_ON_STEP``. At that
-    step the success bonus goes to 0. The target is not
+    step the success bonus goes to 0, and a horizon timeout that never
+    reached starts paying −200. The target is not
     redrawn inside the episode. At ``_FILTER_ON_STEP`` the pose-tracking
     penalties go to 0. ``action_rate`` goes to 0, and a 10% step pays −2
     once the filter is on. ``ovf_rewind_bonus`` is −0.02, then −1.
@@ -454,6 +468,19 @@ class CRIFCurriculumCfg:
                 "switch_step": _FILTER_ON_STEP,
                 "initial_weight": 600.0,
                 "final_weight": 0.0,
+            },
+        },
+    )
+    # 0 until _FILTER_ON_STEP, then −200. Same step the success bonus goes to 0.
+    timeout_no_reach_weight = CurrTerm(
+        func=mdp.modify_term_cfg,
+        params={
+            "address": "rewards.timeout_no_reach.weight",
+            "modify_fn": mdp.reward_weight_step_by_step,
+            "modify_params": {
+                "switch_step": _FILTER_ON_STEP,
+                "initial_weight": 0.0,
+                "final_weight": -200.0,
             },
         },
     )
