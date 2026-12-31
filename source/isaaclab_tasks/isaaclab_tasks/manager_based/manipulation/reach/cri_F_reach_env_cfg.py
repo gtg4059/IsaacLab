@@ -458,32 +458,35 @@ class CRIFCurriculumCfg:
     #         },
     #     },
     # )
-    # 600 until _FILTER_ON_STEP, then 0. Same step as the tracking penalties.
-    reach_success_bonus_weight = CurrTerm(
-        func=mdp.modify_term_cfg,
-        params={
-            "address": "rewards.reach_success_bonus.weight",
-            "modify_fn": mdp.reward_weight_step_by_step,
-            "modify_params": {
-                "switch_step": _FILTER_ON_STEP,
-                "initial_weight": 600.0,
-                "final_weight": 0.0,
-            },
-        },
-    )
-    # 0 until _FILTER_ON_STEP, then −200. Same step the success bonus goes to 0.
-    timeout_no_reach_weight = CurrTerm(
-        func=mdp.modify_term_cfg,
-        params={
-            "address": "rewards.timeout_no_reach.weight",
-            "modify_fn": mdp.reward_weight_step_by_step,
-            "modify_params": {
-                "switch_step": _FILTER_ON_STEP,
-                "initial_weight": 0.0,
-                "final_weight": -200.0,
-            },
-        },
-    )
+    
+    # # 600 until _FILTER_ON_STEP, then 0. Same step as the tracking penalties.
+    # reach_success_bonus_weight = CurrTerm(
+    #     func=mdp.modify_term_cfg,
+    #     params={
+    #         "address": "rewards.reach_success_bonus.weight",
+    #         "modify_fn": mdp.reward_weight_step_by_step,
+    #         "modify_params": {
+    #             "switch_step": _FILTER_ON_STEP,
+    #             "initial_weight": 600.0,
+    #             "final_weight": 0.0,
+    #         },
+    #     },
+    # )
+    
+    # # 0 until _FILTER_ON_STEP, then −200. Same step the success bonus goes to 0.
+    # timeout_no_reach_weight = CurrTerm(
+    #     func=mdp.modify_term_cfg,
+    #     params={
+    #         "address": "rewards.timeout_no_reach.weight",
+    #         "modify_fn": mdp.reward_weight_step_by_step,
+    #         "modify_params": {
+    #             "switch_step": _FILTER_ON_STEP,
+    #             "initial_weight": 0.0,
+    #             "final_weight": -200.0,
+    #         },
+    #     },
+    # )
+    
     # Same step as cri_filter_enabled.
     end_effector_position_tracking_weight = CurrTerm(
         func=mdp.modify_term_cfg,

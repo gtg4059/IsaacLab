@@ -52,7 +52,7 @@ TIME_PROGRESS_TAU = 0.08
 # Short-path delay on 16-33-57 / 18000: ratio 1.967, delay 2.519 s, is_alive 5.04.
 # A pose that is still at progress 0.5 when the fast clock is at 1.0 pays TIME_GAIN * 0.5.
 # 16 * 0.5 = 8, above that is_alive cost.
-TIME_GAIN = 16.0
+TIME_GAIN = 4.0
 
 
 def reached_trajectory_step_mask(
