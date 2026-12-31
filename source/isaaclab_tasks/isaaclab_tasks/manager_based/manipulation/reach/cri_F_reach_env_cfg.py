@@ -268,12 +268,12 @@ class CRIFRewardsCfg:
 
     end_effector_position_tracking = RewTerm(
         func=mdp.position_command_error,
-        weight=-0.2,
+        weight=-0.6,
         params={"asset_cfg": SceneEntityCfg("robot", body_names="ee_link"), "command_name": "ee_pose"},
     )
     end_effector_orientation_tracking = RewTerm(
         func=mdp.orientation_command_error,
-        weight=-0.1,
+        weight=-0.3,
         params={"asset_cfg": SceneEntityCfg("robot", body_names="ee_link"), "command_name": "ee_pose"},
     )
     # Soft line at 0.96 on the raw CRI of the policy command. y = 0 at or below it.
@@ -446,7 +446,7 @@ class CRIFCurriculumCfg:
             "modify_fn": mdp.reward_weight_step_by_step,
             "modify_params": {
                 "switch_step": _FILTER_ON_STEP,
-                "initial_weight": -0.2,
+                "initial_weight": -0.6,
                 "final_weight": 0.0,
             },
         },
@@ -458,7 +458,7 @@ class CRIFCurriculumCfg:
             "modify_fn": mdp.reward_weight_step_by_step,
             "modify_params": {
                 "switch_step": _FILTER_ON_STEP,
-                "initial_weight": -0.1,
+                "initial_weight": -0.3,
                 "final_weight": 0.0,
             },
         },
