@@ -15,6 +15,8 @@ The path loss is the joint L2 from the one-step predicted pose to the
 nearest spline sample. After the path the loss holds ``q_reach``.
 The time loss is the path-progress lag behind a clock faster than the
 spline, times a gain that exceeds the ``is_alive`` cost of that delay.
+The clock is episode elapsed time, so rollback seconds stay in that lag.
+A timeout still enters the time loss.
 """
 
 from isaaclab.utils import configclass
@@ -60,6 +62,8 @@ class UR10CRIFVelReachEnvCfg(UR10CRIFReachEnvCfg):
         # from the one-step predicted pose to the nearest spline sample.
         # After the path the loss holds q_reach. The time loss is the
         # path-progress lag behind a clock faster than the spline.
+        # Episode elapsed keeps rollback seconds on that clock. A timeout
+        # still enters the time loss.
         self.commands.ee_pose.expert_fraction = 0.2
 
 

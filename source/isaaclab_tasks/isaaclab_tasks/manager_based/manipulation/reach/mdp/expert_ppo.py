@@ -16,14 +16,16 @@ nearest spline sample. After the path the hold loss is the joint L2 to
 ``q_reach``. The time loss is the path-progress lag of that predicted
 pose behind a clock that runs at ``TIME_SCALE`` of the spline duration.
 The lag is multiplied by ``TIME_GAIN`` so a short-path delay pays more
-than the ``is_alive`` cost of the same seconds. The actor and the critic
-do not read the expert group.
+than the ``is_alive`` cost of the same seconds. The clock is episode
+elapsed time, so an OVF rollback that keeps the episode clock also
+lengthens that lag. The actor and the critic do not read the expert group.
 
-When the expert weight is below 1, the loss uses a trajectory only after
-that episode reaches. A timeout drops the episode. Steps of an episode
-that is still running wait until that episode ends. When the expert
-weight is 1, every collected trajectory enters the behavior-cloning loss.
-The reward losses stay in the update.
+When the expert weight is below 1, the path loss uses a trajectory only
+after that episode reaches. A timeout still enters the time loss, so
+rollback seconds that end in timeout stay in ``expert_bc_time``. Steps of
+an episode that is still running wait until that episode ends. When the
+expert weight is 1, every collected trajectory enters the behavior-cloning
+loss. The reward losses stay in the update.
 """
 
 from __future__ import annotations
@@ -92,9 +94,13 @@ class ExpertPPO(PPO):
         lam, ratio = self._expert_lambda()
         if all_rollout_bc_when_lambda_one(lam):
             bc_obs = self._all_rollout_bc_obs()
+            timeout_obs = None
         else:
             bc_obs = self._reached_bc_obs()
+            timeout_obs = self._timeout_bc_obs()
         bc_steps = 0 if bc_obs is None else int(bc_obs.batch_size[0])
+        if timeout_obs is not None:
+            bc_steps += int(timeout_obs.batch_size[0])
 
         if self.actor.is_recurrent or self.critic.is_recurrent:
             generator = self.storage.recurrent_mini_batch_generator(self.num_mini_batches, self.num_learning_epochs)
@@ -166,7 +172,7 @@ class ExpertPPO(PPO):
                 value_loss = (batch.returns - values).pow(2).mean()
 
             loss = surrogate_loss + self.value_loss_coef * value_loss - self.entropy_coef * entropy.mean()
-            bc_loss = self._expert_bc_on_reached(bc_obs, lam)
+            bc_loss = self._expert_bc_on_reached(bc_obs, lam, timeout_obs)
             if lam > 0.0:
                 loss = loss + lam * bc_loss
 
@@ -234,6 +240,7 @@ class ExpertPPO(PPO):
             mean_symmetry_loss /= num_updates
         self.storage.clear()
         self._bc_ready = []
+        self._bc_timeout = []
 
         loss_dict = {
             "value": mean_value_loss,
@@ -259,7 +266,11 @@ class ExpertPPO(PPO):
         return command.refresh_lambda()
 
     def _gate_expert_bc(self, step_obs: TensorDict, dones: torch.Tensor) -> None:
-        """Hold this episode until it reaches or times out."""
+        """Hold this episode until it reaches or times out.
+
+        A reach keeps the path loss and the time loss. A timeout keeps the
+        time loss, including seconds added by an OVF rollback.
+        """
         command = self.spline_command
         if command is None:
             return
@@ -267,6 +278,8 @@ class ExpertPPO(PPO):
         self._append_bc_pending(step_obs)
         reached, timed_out = self._reach_and_timeout(command._env, dones)
         failed = timed_out | ((dones.to(device=self.device).reshape(-1) > 0) & ~reached)
+        if bool(timed_out.any()):
+            self._flush_timeout_trajectory(timed_out)
         if bool(failed.any()):
             self._bc_pending_len[failed] = 0
         if bool(reached.any()):
@@ -288,6 +301,7 @@ class ExpertPPO(PPO):
         self._bc_pending_len = torch.zeros(num_envs, device=self.device, dtype=torch.long)
         self._bc_max_len = max_len
         self._bc_ready: list[TensorDict] = []
+        self._bc_timeout: list[TensorDict] = []
 
     def _append_bc_pending(self, step_obs: TensorDict) -> None:
         pending_len = self._bc_pending_len
@@ -312,22 +326,28 @@ class ExpertPPO(PPO):
             timed_out = done & ~reached
         return reached, timed_out
 
-    def _flush_reached_trajectory(self, reached: torch.Tensor) -> None:
+    def _flush_pending(self, done: torch.Tensor, ready: list[TensorDict]) -> None:
         max_steps = int(self._bc_pending_len.max().item())
         if max_steps <= 0:
-            self._bc_pending_len[reached] = 0
+            self._bc_pending_len[done] = 0
             return
-        valid = reached_trajectory_step_mask(self._bc_pending_len, reached, max_steps).reshape(-1)
+        valid = reached_trajectory_step_mask(self._bc_pending_len, done, max_steps).reshape(-1)
         if not bool(valid.any()):
-            self._bc_pending_len[reached] = 0
+            self._bc_pending_len[done] = 0
             return
         num_envs = int(self._bc_pending_len.shape[0])
         data = {}
         for key, value in self._bc_pending.items():
             flat = value[:max_steps].reshape(max_steps * num_envs, *value.shape[2:])
             data[key] = flat[valid]
-        self._bc_ready.append(TensorDict(data, batch_size=[int(valid.sum().item())], device=self.device))
-        self._bc_pending_len[reached] = 0
+        ready.append(TensorDict(data, batch_size=[int(valid.sum().item())], device=self.device))
+        self._bc_pending_len[done] = 0
+
+    def _flush_reached_trajectory(self, reached: torch.Tensor) -> None:
+        self._flush_pending(reached, self._bc_ready)
+
+    def _flush_timeout_trajectory(self, timed_out: torch.Tensor) -> None:
+        self._flush_pending(timed_out, self._bc_timeout)
 
     def _all_rollout_bc_obs(self) -> TensorDict | None:
         """Every step in this collection, including timeout and unfinished episodes."""
@@ -336,8 +356,7 @@ class ExpertPPO(PPO):
             return None
         return observations.flatten(0, 1)
 
-    def _reached_bc_obs(self) -> TensorDict | None:
-        ready = getattr(self, "_bc_ready", None)
+    def _cat_ready(self, ready: list[TensorDict] | None) -> TensorDict | None:
         if not ready:
             return None
         if len(ready) == 1:
@@ -346,21 +365,60 @@ class ExpertPPO(PPO):
         count = int(data[next(iter(data))].shape[0])
         return TensorDict(data, batch_size=[count], device=self.device)
 
-    def _expert_bc_on_reached(self, bc_obs: TensorDict | None, lam: float) -> torch.Tensor:
-        if bc_obs is None or lam <= 0.0:
-            return self.actor.output_mean.sum() * 0.0
+    def _reached_bc_obs(self) -> TensorDict | None:
+        return self._cat_ready(getattr(self, "_bc_ready", None))
+
+    def _timeout_bc_obs(self) -> TensorDict | None:
+        return self._cat_ready(getattr(self, "_bc_timeout", None))
+
+    def _forward_bc_obs(self, bc_obs: TensorDict) -> TensorDict:
         # Reached trajectories and a lambda-1 rollout can still be inference
         # tensors. Clone before the actor forward and the BC loss.
         bc_obs = bc_obs.clone()
         # The PPO forward left its own mean. This forward writes the BC-batch mean.
         self.actor(bc_obs, stochastic_output=True)
-        return self._expert_bc_loss(bc_obs, int(bc_obs.batch_size[0]))
+        return bc_obs
 
-    def _expert_bc_loss(self, observations, original_batch_size: int) -> torch.Tensor:
+    def _expert_bc_on_reached(
+        self, bc_obs: TensorDict | None, lam: float, timeout_obs: TensorDict | None = None
+    ) -> torch.Tensor:
+        if lam <= 0.0 or (bc_obs is None and timeout_obs is None):
+            self._last_bc_path = 0.0
+            self._last_bc_time = 0.0
+            return self.actor.output_mean.sum() * 0.0
+        path_loss = self.actor.output_mean.sum() * 0.0
+        time_num = path_loss
+        time_den = path_loss
+        if bc_obs is not None:
+            bc_obs = self._forward_bc_obs(bc_obs)
+            q_err, t_err, mask = self._expert_bc_terms(bc_obs, int(bc_obs.batch_size[0]))
+            weight = mask.sum()
+            if float(weight) > 0.0:
+                path_loss = (q_err * mask).sum() / weight
+                time_num = (t_err * mask).sum()
+                time_den = weight
+        if timeout_obs is not None:
+            timeout_obs = self._forward_bc_obs(timeout_obs)
+            _, t_err, mask = self._expert_bc_terms(timeout_obs, int(timeout_obs.batch_size[0]))
+            weight = mask.sum()
+            if float(weight) > 0.0:
+                time_num = time_num + (t_err * mask).sum()
+                time_den = time_den + weight
+        if float(time_den) <= 0.0:
+            self._last_bc_path = 0.0
+            self._last_bc_time = 0.0
+            return path_loss
+        time_loss = time_num / time_den
+        self._last_bc_path = float(path_loss.detach())
+        self._last_bc_time = float(time_loss.detach())
+        return path_loss + time_loss
+
+    def _expert_bc_terms(self, observations, original_batch_size: int):
         expert = observations.get("expert") if hasattr(observations, "get") else None
         command = self.spline_command
+        empty = torch.zeros(original_batch_size, device=self.device)
         if expert is None or command is None:
-            return self.actor.output_mean.sum() * 0.0
+            return empty, empty, empty
         expert = expert[:original_batch_size]
         if expert.shape[-1] != EXPERT_OBS_WIDTH:
             raise RuntimeError(
@@ -399,15 +457,7 @@ class ExpertPPO(PPO):
         elapsed = expert[:, EXPERT_ELAPSED_INDEX].detach()
         spline_time = expert[:, EXPERT_SPLINE_TIME_INDEX].detach()
         t_err = _path_time_loss(command, q_pred, path, elapsed, spline_time, dt)
-        per_env = q_err + t_err
-        weight = mask.sum()
-        if float(weight) <= 0.0:
-            self._last_bc_path = 0.0
-            self._last_bc_time = 0.0
-            return per_env.sum() * 0.0
-        self._last_bc_path = float(((q_err * mask).sum() / weight).detach())
-        self._last_bc_time = float(((t_err * mask).sum() / weight).detach())
-        return (per_env * mask).sum() / weight
+        return q_err, t_err, mask
 
 
 def _path_angle_loss(
@@ -449,9 +499,11 @@ def _path_time_loss(
 ) -> torch.Tensor:
     """Lag of predicted path progress behind a clock faster than the spline.
 
-    ``TIME_SCALE`` 0.85 puts the clock at the path end after 85% of the
-    spline duration. ``TIME_GAIN`` 16 makes a lag of 0.5 pay 8, above the
-    ``is_alive`` cost 5.04 of the 18000 short-path delay.
+    ``elapsed`` is episode time. An OVF rollback keeps that clock and
+    returns the arm to the spawn, so the lag grows by the rolled-back
+    seconds. ``TIME_SCALE`` 0.85 puts the clock at the path end after 85%
+    of the spline duration. ``TIME_GAIN`` 16 makes a lag of 0.5 pay 8,
+    above the ``is_alive`` cost 5.04 of the 18000 short-path delay.
     """
     if getattr(command, "_actions", None) is None:
         return q_pred.sum(dim=-1) * 0.0

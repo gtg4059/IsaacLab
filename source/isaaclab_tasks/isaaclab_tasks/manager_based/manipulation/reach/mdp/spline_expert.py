@@ -33,7 +33,9 @@ from the one-step predicted pose to the nearest spline sample. Hold uses
 the joint L2 to ``q_reach``. The same loss adds a time term: the
 one-step predicted pose's path progress is compared with a clock that
 runs faster than the spline, and a late pose pays that lag times a gain
-large enough to exceed the ``is_alive`` cost of the same delay.
+large enough to exceed the ``is_alive`` cost of the same delay. The clock
+is episode elapsed time. A rollback keeps that clock, so the rolled-back
+seconds stay in the time loss. A timeout still enters that time loss.
 
 The expert vector is current ``q``, current ``qd``, target ``q``, target
 ``qd``, target ``qdd``, target ``tau``, the mask, a hold flag, the
