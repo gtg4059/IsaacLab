@@ -65,7 +65,7 @@ class FrankaCRIFReachEnvCfg(CRIFReachEnvCfg):
         self.commands.ee_pose.ranges.pitch = (-math.pi, math.pi)
         self.commands.ee_pose.ranges.yaw = (-math.pi, math.pi)
         # Fresh spawn: one panda_hand pose in the position and angle ranges above, then IK.
-        # A timeout draws a new IK pose. A CRI rollback restores this episode's spawn.
+        # A timeout or an OVF end draws a new IK pose.
         arm = [
             name
             for name in FRANKA_PANDA_CFG.init_state.joint_pos
@@ -83,7 +83,7 @@ class FrankaCRIFReachEnvCfg(CRIFReachEnvCfg):
 
 @configclass
 class FrankaCRIFReachEnvCfg_PLAY(FrankaCRIFReachEnvCfg):
-    """Franka play. One env, no observation noise, filter on, rollback above OVF."""
+    """Franka play. One env, no observation noise, filter on, episode ends above OVF."""
 
     def __post_init__(self):
         super().__post_init__()

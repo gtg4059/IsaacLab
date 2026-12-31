@@ -53,9 +53,20 @@ def CRI_OVF(
     asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
     threshold: float = 0.96,
 ) -> torch.Tensor:
-    """Terminate when any collision point CRI exceeds ``threshold``."""
+    """Terminate when the OVF CRI peak exceeds ``threshold``.
+
+    The peak is ``cri_ovf_peak`` when that buffer exists: the larger of the
+    stored CRI and the certificate saved before a play scale. Otherwise the
+    peak is the row maximum of ``asset.data.CRI``.
+    """
     asset: Articulation = env.scene[asset_cfg.name]
-    result, _ = torch.max(asset.data.CRI, dim=1)
+    peak_fn = getattr(asset.data, "cri_ovf_peak", None)
+    if callable(peak_fn):
+        return peak_fn() > threshold
+    cri = asset.data.CRI
+    if cri.ndim == 1:
+        return cri > threshold
+    result, _ = torch.max(cri, dim=1)
     return result > threshold
 
 

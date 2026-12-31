@@ -29,12 +29,13 @@ once the filter is on.
 The stored CRI in training is the DLL certificate of that end state. A QP
 step that changes the end velocity stores ``AtMotionState(q_sent, qd_sent)``.
 A 10% step does not replace it. The observation is that prediction from the
-previous step. Rollback, in training and in play, uses the larger of the stored
-CRI and that certificate peak, and returns the arm when it exceeds
-``terminations.OVF``.
+previous step. OVF, in training and in play, uses the larger of the stored
+CRI and that certificate peak, and ends the episode when it exceeds
+``terminations.OVF``. That termination pays ``termination_penalty`` −200.
+The penalty reads only the OVF term, so a reach does not pay it.
 ``Episode_CRI_Filter/filtered_ovf`` stays 0.
-The episode keeps its goal. Play records the attempt that starts at an OVF
-rollback.
+The episode keeps its goal until a reach. An OVF reset keeps that goal and
+draws a new arm.
 
 The arm action calls ``run_cri_filter`` so the CRI observation stays
 :func:`mdp.cri_filter_pre`. ``filter_enabled`` is False until the curriculum
@@ -281,13 +282,19 @@ class CRIFRewardsCfg:
     )
     # Soft line at 0.96 on the raw CRI of the policy command. y = 0 at or below it.
     # Above it, y = max raw CRI - 0.96. Weight is -0.02, then -1.
-    # Crossing terminations.OVF rolls the arm back and does not end the episode.
+    # Crossing terminations.OVF ends the episode. The arm is not rolled back.
     ovf_rewind_bonus = RewTerm(
         func=mdp.ovf_rewind_bonus,
         weight=-0.02,
         params={"threshold": 0.96},
     )
-    termination_penalty = RewTerm(func=mdp.is_terminated, weight=0.0)
+    # Pays on OVF only. Reach stays a true terminal and does not pay this term.
+    # Horizon timeout is time_out, so this term does not charge a miss.
+    termination_penalty = RewTerm(
+        func=mdp.is_terminated_term,
+        weight=-200.0,
+        params={"term_keys": "OVF"},
+    )
     # −0.1 until _FILTER_ON_STEP, then 0.
     action_rate = RewTerm(func=mdp.action_rate_l2_clamped, weight=-0.01)
     # 0 until _FILTER_ON_STEP, then −2. y = 1 only on a 10% step.
@@ -333,7 +340,7 @@ class CRIFRewardsCfg:
 
 @configclass
 class CRIFTerminationsCfg:
-    """Timeout, a one-shot reach, and a CRI line that does not end the episode."""
+    """Timeout, a one-shot reach, and a CRI line that ends the episode."""
 
     time_out = DoneTerm(func=mdp.time_out, time_out=True)
     # A reach ends the episode. The term stays enabled for the whole run.
@@ -342,10 +349,10 @@ class CRIFTerminationsCfg:
         params={"reward_term_name": "reach_success_bonus", "enabled": True},
         time_out=False,
     )
-    # Not an episode end. rewind_on_cri reads this threshold.
+    # Ends the episode when the OVF peak exceeds this line.
     # 1.6 until _OVF_THRESHOLD_STEP, then 1.2.
     OVF = DoneTerm(
-        func=mdp.cri_boundary_continue,
+        func=mdp.CRI_OVF,
         params={"threshold": 1.2},
     )
 
@@ -375,8 +382,7 @@ class CRIFEventCfg:
                 "wrist_2_joint": (0.0, 0.0),
                 "wrist_3_joint": (0.0, 0.0),
             },
-            # A timeout is a new episode, so it draws a new arm. An OVF rollback
-            # restores this episode's spawn and does not run this event.
+            # A timeout or an OVF end is a new episode, so it draws a new arm.
             "keep_failed_spawn": False,
         },
     )
@@ -384,7 +390,7 @@ class CRIFEventCfg:
         func=mdp.rewind_arm_on_cri_limit,
         mode="interval",
         interval_range_s=(0.0, 0.0),
-        params={"enabled": True},
+        params={"enabled": False},
     )
     # Stays off. The robot config sets the tracked body. Play can turn it on.
     resample_ee_pose_on_reach = EventTerm(
@@ -412,8 +418,8 @@ class CRIFCurriculumCfg:
     redrawn inside the episode. At ``_FILTER_ON_STEP`` the pose-tracking
     penalties go to 0. ``action_rate`` goes to 0, and a 10% step pays −2
     once the filter is on. ``ovf_rewind_bonus`` is −0.02, then −1.
-    ``is_alive`` is 0, then −2, then −6. ``terminations.OVF`` is 1.6 until
-    ``_OVF_THRESHOLD_STEP``, then 1.2. From the first step the expert
+    ``is_alive`` is 0, then −2, then −6. ``terminations.OVF`` ends the
+    episode at 1.2 and pays ``termination_penalty`` −200. From the first step the expert
     share is ``fraction_start`` and the loss weight is ``lambda_start``.
     At ``_FILTER_ON_STEP`` ``expert_fraction`` is ``fraction_on`` and the
     loss weight is ``lambda_on``. While that weight is 1 every collected
@@ -421,7 +427,8 @@ class CRIFCurriculumCfg:
     stay in the update. The expert command follows the c-spline
     sample, the mask stays on until the episode resets, and each path has
     the same weight. Below weight 1 the behavior-cloning loss uses only
-    trajectories that reach. A timeout drops that episode.
+    trajectories that reach. A timeout or an OVF end drops that episode
+    from the path loss. A timeout still enters the time loss.
     The angle target is one sample ahead of the floor
     sample. A late arm keeps that same floor-plus-one angle. On both
     plants the path loss matches ``q``.
@@ -571,7 +578,7 @@ class CRIFCurriculumCfg:
         },
     )
     # 1.6 until iteration 16000, then 1.2.
-    # rewind_on_cri reads this line.
+    # CRI_OVF reads this line and ends the episode.
     # ovf_threshold = CurrTerm(
     #     func=mdp.modify_term_cfg,
     #     params={
@@ -623,7 +630,7 @@ def apply_cri_f(cfg, *, joint_names: list[str], ee_body: str, arm_links: list[st
     cfg.observations.policy.ee_pose_error.params["asset_cfg"].body_names = [ee_body]
     cfg.observations.policy.link_lin_vel.params["asset_cfg"].body_names = list(arm_links)
     cfg.events.resample_ee_pose_on_reach.params["asset_cfg"].body_names = [ee_body]
-    # A timeout is a new episode, so it draws a new arm. An OVF rollback does not.
+    # A timeout or an OVF end is a new episode, so it draws a new arm.
     cfg.events.reset_robot_joints.params["keep_failed_spawn"] = False
 
 
@@ -657,13 +664,14 @@ def apply_cri_f_vel(cfg, *, joint_names: list[str], ee_body: str, arm_links: lis
 
 
 def apply_cri_f_play(cfg) -> None:
-    """Play: filter from the first step, end on the first reach, rollback above OVF.
+    """Play: filter from the first step, end on the first reach, end above OVF.
 
     A prediction at or above 0.96 is forwarded once at 0.12 of the end velocity.
     That forward is AtMotionState at ``q + qd_end * dt`` of the
     scaled command. Play sends that command only when the forward is at or under
     0.96, and otherwise forwards 0.1 of the end velocity. Training still sends
-    0.1 and does not recompute. A reach still ends the episode. Play starts
+    0.1 and does not recompute. A reach still ends the episode. An OVF peak
+    above ``terminations.OVF`` also ends the episode. Play starts
     at step 0, so the success bonus stays 600, and the target is not redrawn.
     """
     cfg.actions.arm_action.filter_enabled = True
@@ -675,8 +683,8 @@ def apply_cri_f_play(cfg) -> None:
         cfg.curriculum.cri_filter_enabled = None
         cfg.curriculum.ovf_threshold = None
     if hasattr(cfg.events, "rewind_on_cri"):
-        cfg.events.rewind_on_cri.params["enabled"] = True
-    # A timeout does not restore the attempt's spawn. The OVF rollback does.
+        cfg.events.rewind_on_cri.params["enabled"] = False
+    # A timeout or an OVF end draws a new arm.
     cfg.events.reset_robot_joints.params["keep_failed_spawn"] = False
 
 

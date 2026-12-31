@@ -17,12 +17,12 @@ nearest spline sample. After the path the hold loss is the joint L2 to
 pose behind a clock that runs at ``TIME_SCALE`` of the spline duration.
 The lag is multiplied by ``TIME_GAIN`` so a short-path delay pays more
 than the ``is_alive`` cost of the same seconds. The clock is episode
-elapsed time, so an OVF rollback that keeps the episode clock also
-lengthens that lag. The actor and the critic do not read the expert group.
+elapsed time. An OVF peak above the termination line ends the episode.
+The actor and the critic do not read the expert group.
 
 When the expert weight is below 1, the path loss uses a trajectory only
-after that episode reaches. A timeout still enters the time loss, so
-rollback seconds that end in timeout stay in ``expert_bc_time``. Steps of
+after that episode reaches. A timeout still enters the time loss. An OVF
+end drops that episode from the reached-only path loss. Steps of
 an episode that is still running wait until that episode ends. When the
 expert weight is 1, every collected trajectory enters the behavior-cloning
 loss. The reward losses stay in the update.
@@ -269,7 +269,7 @@ class ExpertPPO(PPO):
         """Hold this episode until it reaches or times out.
 
         A reach keeps the path loss and the time loss. A timeout keeps the
-        time loss, including seconds added by an OVF rollback.
+        time loss. An OVF end drops the pending path trajectory.
         """
         command = self.spline_command
         if command is None:
@@ -499,9 +499,8 @@ def _path_time_loss(
 ) -> torch.Tensor:
     """Lag of predicted path progress behind a clock faster than the spline.
 
-    ``elapsed`` is episode time. An OVF rollback keeps that clock and
-    returns the arm to the spawn, so the lag grows by the rolled-back
-    seconds. ``TIME_SCALE`` 0.85 puts the clock at the path end after 85%
+    ``elapsed`` is episode time. An OVF end stops that clock with the
+    episode. ``TIME_SCALE`` 0.85 puts the clock at the path end after 85%
     of the spline duration. ``TIME_GAIN`` 16 makes a lag of 0.5 pay 8,
     above the ``is_alive`` cost 5.04 of the 18000 short-path delay.
     """
