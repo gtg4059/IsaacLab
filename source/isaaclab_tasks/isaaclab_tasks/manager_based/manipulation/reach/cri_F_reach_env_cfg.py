@@ -297,7 +297,7 @@ class CRIFRewardsCfg:
     termination_penalty = RewTerm(
         func=mdp.ovf_termination_penalty,
         weight=-300.0,
-        params={"term_keys": "OVF", "early_s": 3.0, "early_scale": 10.0},
+        params={"term_keys": "OVF", "early_s": 1.0, "early_scale": 10.0},
     )
     # −0.1 until _FILTER_ON_STEP, then 0.
     action_rate = RewTerm(func=mdp.action_rate_l2_clamped, weight=-0.01)
