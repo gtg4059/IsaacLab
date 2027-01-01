@@ -176,7 +176,7 @@ class _CRIFCurrentCfg(ObsGroup):
         params={"command_name": "ee_pose", "asset_cfg": SceneEntityCfg("robot", body_names="ee_link")},
         noise=Unoise(n_min=-0.002, n_max=0.002),
     )
-    # Previous step's CRI of the sent command. Filter off: that is the raw forward.
+    # This step's CRI of the sent command. Filter off: that is the raw forward.
     CRI = ObsTerm(func=mdp.cri_filter_pre)
     joint_pos = ObsTerm(func=mdp.joint_pos, noise=Unoise(n_min=-0.001, n_max=0.001))
     joint_vel = ObsTerm(func=mdp.joint_vel, noise=Unoise(n_min=-0.001, n_max=0.001))

@@ -34,6 +34,13 @@ episode from the path loss. Steps of an episode that is still running
 wait until that episode ends. When the expert weight is 1, every
 collected trajectory enters the behavior-cloning loss. The reward losses
 stay in the update.
+
+Each update also logs ``expert_bc_ratio``, the median time multiple of
+those BC trajectories versus the spline. A reach uses duration / spline
+duration. A timeout uses duration / (path progress × spline duration),
+the implied time to finish at the observed pace. The ratio is 1 when the
+trajectory matches the spline time. A ratio below 1 is faster than the
+spline. ``expert_bc_time`` stays the path-progress lag.
 """
 
 from __future__ import annotations
@@ -84,6 +91,33 @@ def reached_trajectory_step_mask(
 def all_rollout_bc_when_lambda_one(lam: float) -> bool:
     """True when the expert weight is 1 and BC uses every collected step."""
     return float(lam) >= 1.0
+
+
+def bc_trajectory_time_ratio(
+    duration: torch.Tensor,
+    spline_time: torch.Tensor,
+    progress: torch.Tensor,
+    finished: torch.Tensor,
+) -> torch.Tensor:
+    """Time multiple of a BC trajectory versus its spline.
+
+    A finished reach uses ``duration / spline_time``. A timeout uses
+    ``duration / (progress * spline_time)``, the implied time to finish
+    at the observed pace. Progress is clamped above 0 so a timeout that
+    never left the start stays a large ratio.
+    """
+    pace = torch.where(finished, torch.ones_like(progress), progress.clamp(min=1.0e-3, max=1.0))
+    return duration / (pace * spline_time.clamp(min=1.0e-6))
+
+
+def median_or_nan(chunks: list[torch.Tensor]) -> float:
+    """Median of concatenated ratio tensors, or NaN when the list is empty."""
+    if not chunks:
+        return float("nan")
+    values = torch.cat([chunk.reshape(-1) for chunk in chunks])
+    if values.numel() == 0:
+        return float("nan")
+    return float(values.median())
 
 
 class ExpertPPO(PPO):
@@ -262,6 +296,9 @@ class ExpertPPO(PPO):
         self.storage.clear()
         self._bc_ready = []
         self._bc_timeout = []
+        bc_ratio, bc_ratio_reach = self._bc_time_ratios()
+        self._bc_ratio_reach = []
+        self._bc_ratio_timeout = []
 
         loss_dict = {
             "value": mean_value_loss,
@@ -271,6 +308,8 @@ class ExpertPPO(PPO):
             "expert_bc_path": mean_bc_path,
             "expert_bc_time": mean_bc_time,
             "expert_bc_speed": mean_bc_speed,
+            "expert_bc_ratio": bc_ratio,
+            "expert_bc_ratio_reach": bc_ratio_reach,
             "expert_lambda": lam,
             "expert_ratio": ratio,
             "expert_bc_steps": float(bc_steps),
@@ -324,6 +363,8 @@ class ExpertPPO(PPO):
         self._bc_max_len = max_len
         self._bc_ready: list[TensorDict] = []
         self._bc_timeout: list[TensorDict] = []
+        self._bc_ratio_reach: list[torch.Tensor] = []
+        self._bc_ratio_timeout: list[torch.Tensor] = []
 
     def _append_bc_pending(self, step_obs: TensorDict) -> None:
         pending_len = self._bc_pending_len
@@ -366,10 +407,67 @@ class ExpertPPO(PPO):
         self._bc_pending_len[done] = 0
 
     def _flush_reached_trajectory(self, reached: torch.Tensor) -> None:
+        self._record_bc_time_ratios(reached, finished=True)
         self._flush_pending(reached, self._bc_ready)
 
     def _flush_timeout_trajectory(self, timed_out: torch.Tensor) -> None:
+        self._record_bc_time_ratios(timed_out, finished=False)
         self._flush_pending(timed_out, self._bc_timeout)
+
+    def _record_bc_time_ratios(self, done: torch.Tensor, finished: bool) -> None:
+        """Store one time multiple per flushed BC trajectory."""
+        pending = getattr(self, "_bc_pending", None)
+        command = self.spline_command
+        if pending is None or command is None:
+            return
+        expert = pending.get("expert") if hasattr(pending, "get") else None
+        if expert is None:
+            return
+        env_ids = done.nonzero(as_tuple=False).flatten()
+        if env_ids.numel() == 0:
+            return
+        lengths = self._bc_pending_len[env_ids]
+        live_len = lengths > 0
+        if not bool(live_len.any()):
+            return
+        env_ids = env_ids[live_len]
+        lengths = lengths[live_len]
+        last_expert = expert[lengths - 1, env_ids]
+        path = last_expert[:, EXPERT_PATH_INDEX].to(dtype=torch.long)
+        spline_time = last_expert[:, EXPERT_SPLINE_TIME_INDEX]
+        live = (path >= 0) & (spline_time > 0.0)
+        if not bool(live.any()):
+            return
+        last_expert = last_expert[live]
+        path = path[live]
+        spline_time = spline_time[live]
+        duration = lengths[live].to(dtype=spline_time.dtype) * float(command._step_dt)
+        if finished:
+            progress = torch.ones_like(duration)
+            done_flag = torch.ones(duration.shape[0], device=duration.device, dtype=torch.bool)
+        else:
+            progress = self._timeout_path_progress(command, last_expert[:, 0:6], path)
+            done_flag = torch.zeros(duration.shape[0], device=duration.device, dtype=torch.bool)
+        ratio = bc_trajectory_time_ratio(duration, spline_time, progress, done_flag).detach()
+        if finished:
+            self._bc_ratio_reach.append(ratio)
+        else:
+            self._bc_ratio_timeout.append(ratio)
+
+    def _timeout_path_progress(self, command, q: torch.Tensor, path: torch.Tensor) -> torch.Tensor:
+        """Nearest-sample path progress of the last timeout pose, from 0 to 1."""
+        if getattr(command, "_q", None) is None:
+            return torch.zeros(q.shape[0], device=q.device, dtype=q.dtype)
+        path_safe = path.clamp(min=0)
+        length = command._lengths[path_safe]
+        nearest, _ = command._nearest_pose(path_safe, q, length)
+        return nearest.to(dtype=q.dtype) / length.to(dtype=q.dtype).clamp(min=1)
+
+    def _bc_time_ratios(self) -> tuple[float, float]:
+        """Median BC time multiple, all flushed trajectories and reach only."""
+        reach = getattr(self, "_bc_ratio_reach", [])
+        timeout = getattr(self, "_bc_ratio_timeout", [])
+        return median_or_nan(reach + timeout), median_or_nan(reach)
 
     def _all_rollout_bc_obs(self) -> TensorDict | None:
         """Every step in this collection, including timeout and unfinished episodes."""

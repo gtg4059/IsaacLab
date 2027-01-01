@@ -199,10 +199,6 @@ class ArticulationData:
         self._cri_filter_strong_target: float = 0.0095
         # Last-dim of the policy CRI vector. Filter on and off must share it.
         self._cri_point_count: int | None = None
-        # Policy sees this on the next observation. The trajectory filter does not change it.
-        self._cri_obs_hold: torch.Tensor | None = None
-        self._cri_obs_hold_step: int | None = None
-        self._cri_obs_hold_return: torch.Tensor | None = None
         self._cri_atmotion_warmed: bool = False
         self._cri_f_runtime_ready: bool = False
         self._cri_f_control_steps: int = 0
@@ -1256,10 +1252,8 @@ class ArticulationData:
         while ``qd`` was already 0.
 
         CRI-F: no solver on reset. Those rows become CRI=0, s=1 (spec t=0, qd≈0).
-        The value the policy reads stays one step behind, so a reset shows 0
-        on the observation that follows it.
+        The observation after reset reads that zero cache.
         """
-        self._clear_cri_obs_hold(env_ids)
         if self._cri_f_obs:
             self._reset_cri_filter_rows(env_ids)
             if self._CRI.data is not None:
@@ -2450,7 +2444,7 @@ class ArticulationData:
         qd_start: torch.Tensor | None = None,
         solver_enabled: bool | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """One ``run_cri_filter(q, qd_RL)`` per env step; store CRI for the next observation.
+        """One ``run_cri_filter(q, qd_RL)`` per env step; store this step's CRI for the observation that follows.
 
         Returns ``(cri_sent, delta, qd_cmd)``. With the filter on, every tick
         ``qd_cmd`` is the CBF-QP solution closest to the policy under
@@ -2679,42 +2673,6 @@ class ArticulationData:
     def cri_filter_enabled(self) -> bool:
         """Whether the CBF command filter is applied. False in the current reach env."""
         return self._cri_filter_enabled
-
-    def _clear_cri_obs_hold(self, env_ids: torch.Tensor | slice | None) -> None:
-        """Drop the delayed CRI so the next observation after reset is empty."""
-        self._cri_obs_hold_step = None
-        self._cri_obs_hold_return = None
-        if self._cri_obs_hold is None:
-            return
-        if env_ids is None or env_ids == slice(None):
-            self._cri_obs_hold = None
-            return
-        if isinstance(env_ids, slice):
-            self._cri_obs_hold[env_ids] = 0
-            return
-        ids = env_ids.reshape(-1).to(device=self.device, dtype=torch.long)
-        if ids.numel() == 0:
-            return
-        self._cri_obs_hold[ids] = 0
-
-    def read_delayed_cri(self, step: int) -> torch.Tensor:
-        """CRI stored at the previous observation.
-
-        The trajectory filter does not choose this value. A control step may
-        compute a new CRI, but the policy reads the one already stored, then
-        that new CRI waits for the following observation. The first read is 0.
-        """
-        if self._cri_obs_hold_step == step and self._cri_obs_hold_return is not None:
-            return self._cri_obs_hold_return
-        current = self.align_cri_observation(self.cri_filter_pre)
-        if self._cri_obs_hold is None or self._cri_obs_hold.shape != current.shape:
-            held = torch.zeros_like(current)
-        else:
-            held = self._cri_obs_hold
-        self._cri_obs_hold = current.detach().clone()
-        self._cri_obs_hold_step = step
-        self._cri_obs_hold_return = held
-        return held
 
     def align_cri_observation(self, cri: torch.Tensor) -> torch.Tensor:
         """Force policy CRI to one value per collision point.

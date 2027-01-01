@@ -27,8 +27,8 @@ From the same step, ``action_rate`` is 0 and each 10% step pays weight −2
 once the filter is on.
 The stored CRI in training is the DLL certificate of that end state. A QP
 step that changes the end velocity stores ``AtMotionState(q_sent, qd_sent)``.
-A 10% step does not replace it. The observation is that prediction from the
-previous step. OVF, in training and in play, uses the larger of the stored
+A 10% step does not replace it. The observation after the step is that
+prediction of the command just sent. OVF, in training and in play, uses the larger of the stored
 CRI and that certificate peak, and ends the episode when it exceeds
 ``terminations.OVF``. That termination pays ``termination_penalty`` −300.
 An OVF end at or before 1.0 s pays 2 times that weight. The penalty reads
@@ -183,7 +183,7 @@ class CRIFObservationsCfg:
             params={"command_name": "ee_pose", "asset_cfg": SceneEntityCfg("robot", body_names="ee_link")},
             noise=Unoise(n_min=-0.002, n_max=0.002),
         )
-        # Previous step's prediction CRI(q_sent, qd_sent).
+        # This step's prediction CRI(q_sent, qd_sent) of the command just sent.
         CRI = ObsTerm(func=mdp.cri_filter_pre)
         joint_pos = ObsTerm(func=mdp.joint_pos, noise=Unoise(n_min=-0.001, n_max=0.001))
         joint_vel = ObsTerm(func=mdp.joint_vel, noise=Unoise(n_min=-0.001, n_max=0.001))
@@ -304,7 +304,7 @@ class CRIFRewardsCfg:
     # 0 until iteration 6000, then −2, then −6 at _FILTER_ON_STEP.
     is_alive = RewTerm(
         func=mdp.is_alive_time_ramp,
-        weight=0.0,
+        weight=-0.1,
         params={"ramp_start_s": 8.0, "ramp_end_s": 16.0, "initial": 1.0, "final": 1.0},
     )
     clean_attempt_time = RewTerm(func=mdp.clean_attempt_time_bonus, weight=0.0)

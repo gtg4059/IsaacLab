@@ -96,7 +96,7 @@ class JointVelocityCriFilterAction(JointVelocityAction):
     cycle. ``cri_limit`` is where ``h`` is zero. The sent command is the
     level QP: every force and pressure row keeps
     ``h(u^k) + g·(u - u^k) >= 0``.
-    Next obs is the CRI of the sent command. First obs is 0.
+    The observation after this step is the CRI of the sent command. First obs is 0.
     """
 
     cfg: "JointVelocityCriFilterActionCfg"

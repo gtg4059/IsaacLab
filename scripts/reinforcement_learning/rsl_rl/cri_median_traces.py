@@ -4,7 +4,7 @@
 """CRI and hand paths for the three median policy traces and their c-splines.
 
 Policy CRI is the logged observation value, ``max_CRI`` in the rollout CSV.
-That is the max of ``cri_filter_pre``, the previous command's prediction.
+That is the max of ``cri_filter_pre``, this step's command prediction.
 The script does not solve AtMotionState for that series. With ``--case7_dir``,
 the c-spline CRI is the Case_7 ``MaxCRI`` and the hand follows those joints.
 Without it, the spline is the rest-to-rest cubic and its analytic velocity.
@@ -162,7 +162,7 @@ def main() -> None:
         else:
             spline_t, spline_q, _spline_qd = _cubic(task_q[0], task_q[-1], duration, dt)
 
-        # The first observation is 0. Each logged max_CRI is the certificate the next observation reads.
+        # The first observation is 0. Each logged max_CRI is this step's certificate.
         policy_cri = [0.0, *logged.tolist()]
         policy_hand = [hand()]
         policy_t = [0.0]
