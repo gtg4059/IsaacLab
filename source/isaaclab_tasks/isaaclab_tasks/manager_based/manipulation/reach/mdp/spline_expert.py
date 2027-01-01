@@ -30,12 +30,17 @@ A rollback to the spawn pose selects sample 0 again.
 The mask value is ``1 / path length`` so each path has the same weight in
 the behavior-cloning average. The behavior-cloning loss is the joint L2
 from the one-step predicted pose to the nearest spline sample. Hold uses
-the joint L2 to ``q_reach``. The same loss adds a time term: the
-one-step predicted pose's path progress is compared with a clock that
-runs faster than the spline, and a late pose pays that lag times a gain
-large enough to exceed the ``is_alive`` cost of the same delay. The clock
-is episode elapsed time. A rollback keeps that clock, so the rolled-back
-seconds stay in the time loss. A timeout still enters that time loss.
+the joint L2 to ``q_reach``. A late arm whose packed target is already
+``q_reach`` keeps that hold. On the path the speed loss is the per-joint
+shortfall below the nearest-sample table speed. A faster command pays 0.
+After the hold, a remaining joint gap above 0.05 rad pays the shortfall
+below the remaining-distance speed floor. The same loss adds a time
+term: the one-step predicted pose's path progress is compared with a
+clock that runs faster than the spline, and a late pose pays that lag
+times a gain large enough to exceed the ``is_alive`` cost of the same
+delay. The clock is episode elapsed time. A rollback keeps that clock,
+so the rolled-back seconds stay in the time loss. A timeout still enters
+the time loss and the speed loss.
 
 The expert vector is current ``q``, current ``qd``, target ``q``, target
 ``qd``, target ``qdd``, target ``tau``, the mask, a hold flag, the

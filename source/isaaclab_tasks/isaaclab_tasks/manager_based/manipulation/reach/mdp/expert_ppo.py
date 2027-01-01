@@ -13,19 +13,24 @@ the spline duration. On both plants the path loss matches the joint
 angle ``q``.
 The path loss is the joint L2 from the one-step predicted pose to the
 nearest spline sample. After the path the hold loss is the joint L2 to
-``q_reach``. The time loss is the path-progress lag of that predicted
-pose behind a clock that runs at ``TIME_SCALE`` of the spline duration.
-The lag is multiplied by ``TIME_GAIN`` so a short-path delay pays more
-than the ``is_alive`` cost of the same seconds. The clock is episode
-elapsed time. An OVF peak above the termination line ends the episode.
-The actor and the critic do not read the expert group.
+``q_reach``. A late arm whose packed target is already ``q_reach`` keeps
+that hold loss. On the path the speed loss is the per-joint shortfall of
+``|qd_end|`` below the nearest-sample table ``|qd|``. A faster command
+pays 0. After the path, while the joint gap to ``q_reach`` is above
+0.05 rad, the speed loss is the shortfall of ``||qd_end||`` below the
+remaining-distance floor. The time loss is the path-progress lag of that
+predicted pose behind a clock that runs at ``TIME_SCALE`` of the spline
+duration. The lag is multiplied by ``TIME_GAIN`` so a short-path delay
+pays more than the ``is_alive`` cost of the same seconds. The clock is
+episode elapsed time. An OVF peak above the termination line ends the
+episode. The actor and the critic do not read the expert group.
 
 When the expert weight is below 1, the path loss uses a trajectory only
-after that episode reaches. A timeout still enters the time loss. An OVF
-end drops that episode from the reached-only path loss. Steps of
-an episode that is still running wait until that episode ends. When the
-expert weight is 1, every collected trajectory enters the behavior-cloning
-loss. The reward losses stay in the update.
+after that episode reaches. A timeout still enters the time loss and the
+speed loss. An OVF end drops that episode from the reached-only path
+loss. Steps of an episode that is still running wait until that episode
+ends. When the expert weight is 1, every collected trajectory enters the
+behavior-cloning loss. The reward losses stay in the update.
 """
 
 from __future__ import annotations
@@ -53,6 +58,12 @@ TIME_PROGRESS_TAU = 0.08
 # A pose that is still at progress 0.5 when the fast clock is at 1.0 pays TIME_GAIN * 0.5.
 # 16 * 0.5 = 8, above that is_alive cost.
 TIME_GAIN = 4.0
+# Hold-late gap, in rad. Above this gap the remaining-distance speed floor stays on.
+HOLD_REACH_GAP = 0.05
+# Packed target this close to q_reach is the hold command, including hold-late.
+HOLD_TARGET_ATOL = 1.0e-4
+# Speed shortfall is rad/s. Gain 1 keeps a 0.5 rad/s shortfall next to a 0.5 rad path error.
+SPEED_GAIN = 1.0
 
 
 def reached_trajectory_step_mask(
@@ -89,6 +100,7 @@ class ExpertPPO(PPO):
         mean_bc_loss = 0.0
         mean_bc_path = 0.0
         mean_bc_time = 0.0
+        mean_bc_speed = 0.0
         mean_rnd_loss = 0.0 if self.rnd else None
         mean_symmetry_loss = 0.0 if self.symmetry else None
         lam, ratio = self._expert_lambda()
@@ -222,6 +234,7 @@ class ExpertPPO(PPO):
             mean_bc_loss += float(bc_loss.detach())
             mean_bc_path += float(getattr(self, "_last_bc_path", 0.0))
             mean_bc_time += float(getattr(self, "_last_bc_time", 0.0))
+            mean_bc_speed += float(getattr(self, "_last_bc_speed", 0.0))
             if mean_rnd_loss is not None:
                 mean_rnd_loss += rnd_loss.item()
             if mean_symmetry_loss is not None:
@@ -234,6 +247,7 @@ class ExpertPPO(PPO):
         mean_bc_loss /= num_updates
         mean_bc_path /= num_updates
         mean_bc_time /= num_updates
+        mean_bc_speed /= num_updates
         if mean_rnd_loss is not None:
             mean_rnd_loss /= num_updates
         if mean_symmetry_loss is not None:
@@ -249,6 +263,7 @@ class ExpertPPO(PPO):
             "expert_bc": mean_bc_loss,
             "expert_bc_path": mean_bc_path,
             "expert_bc_time": mean_bc_time,
+            "expert_bc_speed": mean_bc_speed,
             "expert_lambda": lam,
             "expert_ratio": ratio,
             "expert_bc_steps": float(bc_steps),
@@ -385,40 +400,50 @@ class ExpertPPO(PPO):
         if lam <= 0.0 or (bc_obs is None and timeout_obs is None):
             self._last_bc_path = 0.0
             self._last_bc_time = 0.0
+            self._last_bc_speed = 0.0
             return self.actor.output_mean.sum() * 0.0
         path_loss = self.actor.output_mean.sum() * 0.0
         time_num = path_loss
         time_den = path_loss
+        speed_num = path_loss
+        speed_den = path_loss
         if bc_obs is not None:
             bc_obs = self._forward_bc_obs(bc_obs)
-            q_err, t_err, mask = self._expert_bc_terms(bc_obs, int(bc_obs.batch_size[0]))
+            q_err, t_err, s_err, mask = self._expert_bc_terms(bc_obs, int(bc_obs.batch_size[0]))
             weight = mask.sum()
             if float(weight) > 0.0:
                 path_loss = (q_err * mask).sum() / weight
                 time_num = (t_err * mask).sum()
+                speed_num = (s_err * mask).sum()
                 time_den = weight
+                speed_den = weight
         if timeout_obs is not None:
             timeout_obs = self._forward_bc_obs(timeout_obs)
-            _, t_err, mask = self._expert_bc_terms(timeout_obs, int(timeout_obs.batch_size[0]))
+            _, t_err, s_err, mask = self._expert_bc_terms(timeout_obs, int(timeout_obs.batch_size[0]))
             weight = mask.sum()
             if float(weight) > 0.0:
                 time_num = time_num + (t_err * mask).sum()
+                speed_num = speed_num + (s_err * mask).sum()
                 time_den = time_den + weight
+                speed_den = speed_den + weight
         if float(time_den) <= 0.0:
             self._last_bc_path = 0.0
             self._last_bc_time = 0.0
+            self._last_bc_speed = 0.0
             return path_loss
         time_loss = time_num / time_den
+        speed_loss = speed_num / speed_den
         self._last_bc_path = float(path_loss.detach())
         self._last_bc_time = float(time_loss.detach())
-        return path_loss + time_loss
+        self._last_bc_speed = float(speed_loss.detach())
+        return path_loss + time_loss + speed_loss
 
     def _expert_bc_terms(self, observations, original_batch_size: int):
         expert = observations.get("expert") if hasattr(observations, "get") else None
         command = self.spline_command
         empty = torch.zeros(original_batch_size, device=self.device)
         if expert is None or command is None:
-            return empty, empty, empty
+            return empty, empty, empty, empty
         expert = expert[:original_batch_size]
         if expert.shape[-1] != EXPERT_OBS_WIDTH:
             raise RuntimeError(
@@ -426,6 +451,7 @@ class ExpertPPO(PPO):
             )
         q = expert[:, 0:6].detach()
         qd = expert[:, 6:12].detach()
+        q_target = expert[:, 12:18].detach()
         # The expert vector still carries table qd, qdd, tau, mass, bias,
         # the delayed-angle integral, and the floor-plus-one sample.
         # The path loss matches the one-step joint angle to the spline.
@@ -453,11 +479,26 @@ class ExpertPPO(PPO):
             qd_end = torch.maximum(torch.minimum(qd_end, limit), -limit)
             qdd_cmd = (qd_end - qd) / dt
         q_pred = q + qd_end * dt
-        q_err = _path_angle_loss(command, q_pred, path, hold)
+        q_err = _path_angle_loss(command, q_pred, path, hold, q_target)
         elapsed = expert[:, EXPERT_ELAPSED_INDEX].detach()
         spline_time = expert[:, EXPERT_SPLINE_TIME_INDEX].detach()
         t_err = _path_time_loss(command, q_pred, path, elapsed, spline_time, dt)
-        return q_err, t_err, mask
+        s_err = _path_speed_loss(
+            command, q, q_pred, qd_end, path, hold, q_target, elapsed, spline_time, dt
+        )
+        return q_err, t_err, s_err, mask
+
+
+def _hold_reach_mask(
+    command,
+    path: torch.Tensor,
+    hold: torch.Tensor,
+    q_target: torch.Tensor,
+) -> torch.Tensor:
+    """True when the packed command is the reach hold, including hold-late."""
+    path_safe = path.clamp(min=0)
+    target_gap = torch.linalg.norm(q_target - command._q_reach[path_safe], dim=-1)
+    return (hold > 0.5) | (target_gap <= HOLD_TARGET_ATOL)
 
 
 def _path_angle_loss(
@@ -465,14 +506,15 @@ def _path_angle_loss(
     q_pred: torch.Tensor,
     path: torch.Tensor,
     hold: torch.Tensor,
+    q_target: torch.Tensor,
 ) -> torch.Tensor:
-    """Joint L2 to the nearest spline sample. Hold uses ``q_reach``."""
+    """Joint L2 to the nearest spline sample. Hold and hold-late use ``q_reach``."""
     if getattr(command, "_actions", None) is None:
         return q_pred.sum(dim=-1) * 0.0
     path_safe = path.clamp(min=0)
     length = command._lengths[path_safe]
     _, nearest_dist = command._nearest_pose(path_safe, q_pred, length)
-    hold_on = hold > 0.5
+    hold_on = _hold_reach_mask(command, path, hold, q_target)
     reach_dist = torch.linalg.norm(q_pred - command._q_reach[path_safe], dim=-1)
     return torch.where(hold_on, reach_dist, nearest_dist)
 
@@ -515,3 +557,49 @@ def _path_time_loss(
     lag = (target - progress).clamp(min=0.0)
     late = (path >= 0) & (spline_time > 0.0)
     return torch.where(late, TIME_GAIN * lag, torch.zeros_like(lag))
+
+
+def _path_speed_cap(command, path: torch.Tensor, length: torch.Tensor) -> torch.Tensor:
+    """Largest table ``||qd||`` on each path, in rad/s."""
+    sample = torch.arange(command._qd.shape[1], device=path.device)
+    valid = sample.unsqueeze(0) <= length.unsqueeze(1)
+    speed = torch.linalg.norm(command._qd[path], dim=-1)
+    speed = torch.where(valid, speed, torch.zeros_like(speed))
+    return speed.max(dim=-1).values.clamp(min=1.0e-6)
+
+
+def _path_speed_loss(
+    command,
+    q: torch.Tensor,
+    q_pred: torch.Tensor,
+    qd_end: torch.Tensor,
+    path: torch.Tensor,
+    hold: torch.Tensor,
+    q_target: torch.Tensor,
+    elapsed: torch.Tensor,
+    spline_time: torch.Tensor,
+    dt: float,
+) -> torch.Tensor:
+    """One-sided speed shortfall. Faster than the floor pays 0.
+
+    On the path the floor is the nearest-sample table ``|qd|`` on each
+    joint. After the hold target, while ``||q_reach - q||`` is above
+    ``HOLD_REACH_GAP``, the floor is the remaining joint distance over the
+    unused ``TIME_SCALE`` clock, capped by that path's peak table speed.
+    """
+    if getattr(command, "_actions", None) is None:
+        return q_pred.sum(dim=-1) * 0.0
+    path_safe = path.clamp(min=0)
+    length = command._lengths[path_safe]
+    nearest, _ = command._nearest_pose(path_safe, q_pred, length)
+    qd_ref = command._qd[path_safe, nearest]
+    on_path = (qd_ref.abs() - qd_end.abs()).clamp(min=0.0).mean(dim=-1)
+    hold_on = _hold_reach_mask(command, path, hold, q_target)
+    remain = torch.linalg.norm(command._q_reach[path_safe] - q, dim=-1)
+    t_left = (TIME_SCALE * spline_time - (elapsed + float(dt))).clamp(min=float(dt))
+    v_floor = torch.minimum(remain / t_left, _path_speed_cap(command, path_safe, length))
+    after_path = (v_floor - torch.linalg.norm(qd_end, dim=-1)).clamp(min=0.0)
+    late_hold = hold_on & (remain > HOLD_REACH_GAP)
+    speed = torch.where(late_hold, after_path, on_path)
+    live = (path >= 0) & (spline_time > 0.0)
+    return torch.where(live, SPEED_GAIN * speed, torch.zeros_like(speed))

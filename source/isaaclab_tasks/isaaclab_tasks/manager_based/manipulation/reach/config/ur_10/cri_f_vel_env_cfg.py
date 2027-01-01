@@ -13,12 +13,17 @@ target is one sample ahead of the floor sample. A late arm keeps that
 same floor-plus-one angle.
 The path loss is the joint L2 from the one-step predicted pose to the
 nearest spline sample. After the path the loss holds ``q_reach``.
+A late arm whose packed target is already ``q_reach`` keeps that hold.
+On the path the speed loss is the per-joint shortfall below the
+nearest-sample table speed. A faster command pays 0. After the hold, a
+remaining joint gap above 0.05 rad pays the shortfall below the
+remaining-distance speed floor.
 The time loss is the path-progress lag behind a clock faster than the
 spline, times a gain that exceeds the ``is_alive`` cost of that delay.
 The clock is episode elapsed time. An OVF peak above 1.2 ends the episode
 and pays ``termination_penalty`` −300. An OVF end at or before 1.0 s pays
-2 times that weight. A timeout still enters the time loss and pays no
-miss penalty.
+2 times that weight. A timeout still enters the time loss and the speed
+loss and pays no miss penalty.
 """
 
 from isaaclab.utils import configclass
@@ -62,10 +67,13 @@ class UR10CRIFVelReachEnvCfg(UR10CRIFReachEnvCfg):
         # target is one sample ahead of the floor sample. A late arm keeps
         # that same floor-plus-one angle. The path loss is the joint L2
         # from the one-step predicted pose to the nearest spline sample.
-        # After the path the loss holds q_reach. The time loss is the
-        # path-progress lag behind a clock faster than the spline.
-        # Episode elapsed is the BC clock. An OVF end stops that episode.
-        # A timeout still enters the time loss.
+        # After the path the loss holds q_reach. A late arm whose packed
+        # target is already q_reach keeps that hold. On the path the speed
+        # loss is the shortfall below the nearest-sample table speed.
+        # The time loss is the path-progress lag behind a clock faster
+        # than the spline. Episode elapsed is the BC clock. An OVF end
+        # stops that episode. A timeout still enters the time loss and
+        # the speed loss.
         self.commands.ee_pose.expert_fraction = 0.2
 
 

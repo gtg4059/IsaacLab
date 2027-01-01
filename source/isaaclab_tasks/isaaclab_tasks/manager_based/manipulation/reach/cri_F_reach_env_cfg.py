@@ -426,7 +426,8 @@ class CRIFCurriculumCfg:
     sample, the mask stays on until the episode resets, and each path has
     the same weight. Below weight 1 the behavior-cloning loss uses only
     trajectories that reach. A timeout or an OVF end drops that episode
-    from the path loss. A timeout still enters the time loss.
+    from the path loss. A timeout still enters the time loss and the
+    speed loss.
     The angle target is one sample ahead of the floor
     sample. A late arm keeps that same floor-plus-one angle. On both
     plants the path loss matches ``q``.
