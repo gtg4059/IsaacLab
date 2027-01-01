@@ -20,10 +20,10 @@ when that pose is within ``expert_match_limit`` and closer. The angle
 target is one sample ahead of the floor sample. Table ``qd``, ``qdd``,
 and ``tau`` keep the next-sample index. A late arm keeps that same
 floor-plus-one angle. The mask stays on until the episode resets. ExpertPPO
-computes the behavior-cloning loss only on trajectories that reach,
-except when the expert weight is 1. Then every collected trajectory
-enters that loss. A timeout drops that episode from the reached-only
-loss. Past the last
+computes the behavior-cloning path loss on trajectories that reach or
+time out, except when the expert weight is 1. Then every collected
+trajectory enters that loss. An OVF end drops that episode from the
+path loss. Past the last
 command, the target is ``q_reach``, the joint angle at the end of the
 path. ``qd = 0`` only after the arm is at ``q_reach``.
 A rollback to the spawn pose selects sample 0 again.
@@ -32,15 +32,18 @@ the behavior-cloning average. The behavior-cloning loss is the joint L2
 from the one-step predicted pose to the nearest spline sample. Hold uses
 the joint L2 to ``q_reach``. A late arm whose packed target is already
 ``q_reach`` keeps that hold. On the path the speed loss is the per-joint
-shortfall below the nearest-sample table speed. A faster command pays 0.
-After the hold, a remaining joint gap above 0.05 rad pays the shortfall
-below the remaining-distance speed floor. The same loss adds a time
+signed shortfall below the nearest-sample table speed, and only while
+the pose stays on that path. A faster command in the same direction
+pays 0. After the hold, a remaining joint gap above 0.05 rad pays the
+shortfall of the speed toward ``q_reach`` below the remaining-distance
+speed floor. Inside that gap the floor turns off and a joint speed
+above 0.20 rad/s pays. The same loss adds a time
 term: the one-step predicted pose's path progress is compared with a
 clock that runs faster than the spline, and a late pose pays that lag
 times a gain large enough to exceed the ``is_alive`` cost of the same
 delay. The clock is episode elapsed time. A rollback keeps that clock,
 so the rolled-back seconds stay in the time loss. A timeout still enters
-the time loss and the speed loss.
+the path loss, the time loss, and the speed loss.
 
 The expert vector is current ``q``, current ``qd``, target ``q``, target
 ``qd``, target ``qdd``, target ``tau``, the mask, a hold flag, the

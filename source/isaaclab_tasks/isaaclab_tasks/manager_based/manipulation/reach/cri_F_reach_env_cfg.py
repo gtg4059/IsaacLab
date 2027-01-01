@@ -424,15 +424,18 @@ class CRIFCurriculumCfg:
     trajectory enters the behavior-cloning loss, and the reward losses
     stay in the update. The expert command follows the c-spline
     sample, the mask stays on until the episode resets, and each path has
-    the same weight. Below weight 1 the behavior-cloning loss uses only
-    trajectories that reach. A timeout or an OVF end drops that episode
-    from the path loss. A timeout still enters the time loss and the
-    speed loss.
+    the same weight. Below weight 1 a reach and a timeout both enter the
+    path loss. An OVF end drops that episode from the path loss. A
+    timeout still enters the time loss and the speed loss.
     The angle target is one sample ahead of the floor
     sample. A late arm keeps that same floor-plus-one angle. On both
     plants the path loss matches ``q``.
     The path loss is the joint L2 from the one-step predicted pose to the
     nearest spline sample. After the path the loss holds ``q_reach``.
+    On the path the speed loss is the signed shortfall below the
+    nearest-sample table speed, and only while the pose stays on that
+    path. Inside 0.05 rad of ``q_reach`` the speed floor turns off and a
+    joint speed above 0.20 rad/s pays.
     The time loss is the path-progress lag behind a clock faster than the
     spline, times a gain that exceeds the ``is_alive`` cost of that delay.
     """
