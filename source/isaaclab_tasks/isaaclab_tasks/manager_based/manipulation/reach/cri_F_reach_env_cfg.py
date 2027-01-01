@@ -523,18 +523,6 @@ class CRIFCurriculumCfg:
             },
         },
     )
-    action_rate_weight = CurrTerm(
-        func=mdp.modify_term_cfg,
-        params={
-            "address": "rewards.action_rate.weight",
-            "modify_fn": mdp.reward_weight_step_by_step,
-            "modify_params": {
-                "switch_step": _FILTER_ON_STEP,
-                "initial_weight": -0.01,
-                "final_weight": 0.0,
-            },
-        },
-    )
     # −2 on a step the 0.1 scale actually sent. Same step as the filter.
     hard_scale_penalty_weight = CurrTerm(
         func=mdp.modify_term_cfg,
