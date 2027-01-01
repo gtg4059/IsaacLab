@@ -559,6 +559,40 @@ class timeout_no_reach_penalty(ManagerTermBase):
         return (timed_out & ~self._ever_reached).float()
 
 
+class ovf_termination_penalty(ManagerTermBase):
+    """OVF end pays 1 after ``early_s``, and ``early_scale`` at or before ``early_s``.
+
+    Reach and the horizon timeout pay 0. Episode time is
+    ``episode_length_buf * step_dt``, counted after the current step.
+    The reward manager then applies ``weight * y * dt``.
+    """
+
+    def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRLEnv):
+        super().__init__(cfg, env)
+        term_keys = cfg.params.get("term_keys", "OVF")
+        self._term_names = env.termination_manager.find_terms(term_keys)
+
+    def __call__(
+        self,
+        env: ManagerBasedRLEnv,
+        term_keys: str | list[str] = "OVF",
+        early_s: float = 0.5,
+        early_scale: float = 10.0,
+    ) -> torch.Tensor:
+        del term_keys
+        hit = torch.zeros(env.num_envs, device=env.device)
+        for term in self._term_names:
+            hit += env.termination_manager.get_term(term)
+        hit = (hit * (~env.termination_manager.time_outs)).float()
+        elapsed_s = env.episode_length_buf.float() * float(env.step_dt)
+        scale = torch.where(
+            elapsed_s <= float(early_s),
+            hit.new_tensor(float(early_scale)),
+            hit.new_tensor(1.0),
+        )
+        return hit * scale
+
+
 def is_alive_time_ramp(
     env: ManagerBasedRLEnv,
     ramp_start_s: float = 12.0,

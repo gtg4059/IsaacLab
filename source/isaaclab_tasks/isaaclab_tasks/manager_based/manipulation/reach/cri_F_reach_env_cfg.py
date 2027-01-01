@@ -6,8 +6,8 @@
 """Shared CRI-F reach. Robot, EE body, and arm joints live in the robot configs.
 
 A reach ends the episode and pays 600 until ``_FILTER_ON_STEP``. At that
-step the success bonus goes to 0, and a horizon timeout that never reached
-starts paying −200. The target is not redrawn inside
+step the success bonus goes to 0. A horizon timeout ends the episode and
+pays no miss penalty. The target is not redrawn inside
 that episode. The next target is the one drawn for the following episode.
 ``is_alive`` is 0 until iteration 6000, then −2, and −6 at ``_FILTER_ON_STEP``.
 
@@ -31,8 +31,9 @@ step that changes the end velocity stores ``AtMotionState(q_sent, qd_sent)``.
 A 10% step does not replace it. The observation is that prediction from the
 previous step. OVF, in training and in play, uses the larger of the stored
 CRI and that certificate peak, and ends the episode when it exceeds
-``terminations.OVF``. That termination pays ``termination_penalty`` −200.
-The penalty reads only the OVF term, so a reach does not pay it.
+``terminations.OVF``. That termination pays ``termination_penalty`` −2000.
+An OVF end at or before 0.5 s pays 10 times that weight. The penalty reads
+only the OVF term, so a reach and a horizon timeout do not pay it.
 ``Episode_CRI_Filter/filtered_ovf`` stays 0.
 The episode keeps its goal until a reach. An OVF reset keeps that goal and
 draws a new arm.
@@ -267,7 +268,7 @@ class CRIFRewardsCfg:
     """CRI-F rewards. Tracking stays until the filter turns on.
 
     A reach that resets the episode pays 600 until ``_FILTER_ON_STEP``.
-    At that step the timeout-without-reach penalty goes from 0 to −200.
+    A horizon timeout pays no miss penalty.
     """
 
     end_effector_position_tracking = RewTerm(
@@ -290,10 +291,12 @@ class CRIFRewardsCfg:
     )
     # Pays on OVF only. Reach stays a true terminal and does not pay this term.
     # Horizon timeout is time_out, so this term does not charge a miss.
+    # After 0.5 s the weight is −2000. At or before 0.5 s the term multiplies
+    # that weight by 10.
     termination_penalty = RewTerm(
-        func=mdp.is_terminated_term,
+        func=mdp.ovf_termination_penalty,
         weight=-200.0,
-        params={"term_keys": "OVF"},
+        params={"term_keys": "OVF", "early_s": 1.0, "early_scale": 10.0},
     )
     # −0.1 until _FILTER_ON_STEP, then 0.
     action_rate = RewTerm(func=mdp.action_rate_l2_clamped, weight=-0.01)
@@ -326,10 +329,9 @@ class CRIFRewardsCfg:
             "hold_square_max": 1,
         },
     )
-    # One-shot −1 on a horizon timeout that never reached. weight * dt is
-    # the paid penalty. 0 until _FILTER_ON_STEP, then −200, the same step
-    # the success bonus goes to 0. The term still runs at weight 0 so a
-    # reach on the timeout step is not marked as a miss.
+    # Horizon timeout that never reached. Weight stays 0, so the miss pays
+    # nothing. The term still runs so a reach on the timeout step is not
+    # marked as a miss.
     timeout_no_reach = RewTerm(
         func=mdp.timeout_no_reach_penalty,
         weight=0.0,
@@ -413,13 +415,14 @@ class CRIFCurriculumCfg:
     """CRI-F schedule. One iteration is ``_PPO_STEPS_PER_ENV`` env steps.
 
     A reach ends the episode and pays 600 until ``_FILTER_ON_STEP``. At that
-    step the success bonus goes to 0, and a horizon timeout that never
-    reached starts paying −200. The target is not
+    step the success bonus goes to 0. A horizon timeout ends the episode
+    and pays no miss penalty. The target is not
     redrawn inside the episode. At ``_FILTER_ON_STEP`` the pose-tracking
     penalties go to 0. ``action_rate`` goes to 0, and a 10% step pays −2
     once the filter is on. ``ovf_rewind_bonus`` is −0.02, then −1.
     ``is_alive`` is 0, then −2, then −6. ``terminations.OVF`` ends the
-    episode at 1.2 and pays ``termination_penalty`` −200. From the first step the expert
+    episode at 1.2 and pays ``termination_penalty`` −2000. An OVF end at
+    or before 0.5 s pays 10 times that weight. From the first step the expert
     share is ``fraction_start`` and the loss weight is ``lambda_start``.
     At ``_FILTER_ON_STEP`` ``expert_fraction`` is ``fraction_on`` and the
     loss weight is ``lambda_on``. While that weight is 1 every collected
@@ -480,7 +483,7 @@ class CRIFCurriculumCfg:
     #     },
     # )
     
-    # # 0 until _FILTER_ON_STEP, then −200. Same step the success bonus goes to 0.
+    # # Stays off. A horizon timeout pays no miss penalty.
     # timeout_no_reach_weight = CurrTerm(
     #     func=mdp.modify_term_cfg,
     #     params={
