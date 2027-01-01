@@ -5,9 +5,8 @@
 
 """Shared CRI-F reach. Robot, EE body, and arm joints live in the robot configs.
 
-A reach ends the episode and pays 600 until ``_FILTER_ON_STEP``. At that
-step the success bonus goes to 0. A horizon timeout ends the episode and
-pays no miss penalty. The target is not redrawn inside
+A reach ends the episode and pays 600 for the whole run. A horizon timeout
+ends the episode and pays no miss penalty. The target is not redrawn inside
 that episode. The next target is the one drawn for the following episode.
 ``is_alive`` is 0 until iteration 6000, then −2, and −6 at ``_FILTER_ON_STEP``.
 
@@ -32,7 +31,7 @@ A 10% step does not replace it. The observation is that prediction from the
 previous step. OVF, in training and in play, uses the larger of the stored
 CRI and that certificate peak, and ends the episode when it exceeds
 ``terminations.OVF``. That termination pays ``termination_penalty`` −300.
-An OVF end at or before 1.0 s pays 10 times that weight. The penalty reads
+An OVF end at or before 1.0 s pays 2 times that weight. The penalty reads
 only the OVF term, so a reach and a horizon timeout do not pay it.
 ``Episode_CRI_Filter/filtered_ovf`` stays 0.
 The episode keeps its goal until a reach. An OVF reset keeps that goal and
@@ -87,11 +86,9 @@ from isaaclab_tasks.manager_based.manipulation.reach.config.ur_10.agents.rsl_rl_
 # One PPO collection. Curriculum switch steps are this times the iteration.
 _PPO_STEPS_PER_ENV = int(NUM_STEPS_PER_ENV)
 # The raw-CRI penalty switches at this step.
-# A reach keeps ending the episode after it. The success bonus goes to 0
-# at _FILTER_ON_STEP, which is this same step.
+# A reach keeps ending the episode after it. The success bonus stays 600.
 _ONE_SHOT_UNTIL = _PPO_STEPS_PER_ENV * 6000
-# The filter, the tracking penalties, the success bonus, and the timeout
-# penalty switch together.
+# The filter and the tracking penalties switch together.
 _FILTER_ON_STEP = _PPO_STEPS_PER_ENV * 6000
 # Expert share and BC weight start at fraction_start and lambda_start.
 _FIRST_STEP = _PPO_STEPS_PER_ENV * 6000
@@ -267,7 +264,7 @@ class CRIFActionsCfg:
 class CRIFRewardsCfg:
     """CRI-F rewards. Tracking stays until the filter turns on.
 
-    A reach that resets the episode pays 600 until ``_FILTER_ON_STEP``.
+    A reach that resets the episode pays 600 for the whole run.
     A horizon timeout pays no miss penalty.
     """
 
@@ -292,12 +289,12 @@ class CRIFRewardsCfg:
     # Pays on OVF only. Reach stays a true terminal and does not pay this term.
     # Horizon timeout is time_out, so this term does not charge a miss.
     # After 1.0 s the weight is −300. At or before 1.0 s the term multiplies
-    # that weight by 10. −300 makes the late paid cost larger than the
-    # remaining is_alive cost of a 15 s attempt.
+    # that weight by 2. The early paid cost matches one reach bonus and stays
+    # larger than the is_alive cost of a 15 s attempt.
     termination_penalty = RewTerm(
         func=mdp.ovf_termination_penalty,
         weight=-300.0,
-        params={"term_keys": "OVF", "early_s": 1.0, "early_scale": 10.0},
+        params={"term_keys": "OVF", "early_s": 1.0, "early_scale": 2.0},
     )
     # −0.1 until _FILTER_ON_STEP, then 0.
     action_rate = RewTerm(func=mdp.action_rate_l2_clamped, weight=-0.01)
@@ -312,10 +309,8 @@ class CRIFRewardsCfg:
     )
     clean_attempt_time = RewTerm(func=mdp.clean_attempt_time_bonus, weight=0.0)
     # One-shot +1 on the arrival step. weight * dt is the paid bonus.
-    # That arrival resets the episode and pays 600 until _FILTER_ON_STEP.
-    # Then the curriculum sets the weight to 0. Staying in the gate does
-    # not keep paying. The term still runs at weight 0 so the success
-    # gate and the arrival logs stay live.
+    # That arrival resets the episode and pays 600 for the whole run.
+    # Staying in the gate does not keep paying.
     reach_success_bonus = RewTerm(
         func=mdp.ReachSuccessCriteria,
         weight=600.0,
@@ -415,15 +410,14 @@ class CRIFEventCfg:
 class CRIFCurriculumCfg:
     """CRI-F schedule. One iteration is ``_PPO_STEPS_PER_ENV`` env steps.
 
-    A reach ends the episode and pays 600 until ``_FILTER_ON_STEP``. At that
-    step the success bonus goes to 0. A horizon timeout ends the episode
-    and pays no miss penalty. The target is not
+    A reach ends the episode and pays 600 for the whole run. A horizon
+    timeout ends the episode and pays no miss penalty. The target is not
     redrawn inside the episode. At ``_FILTER_ON_STEP`` the pose-tracking
     penalties go to 0. ``action_rate`` goes to 0, and a 10% step pays −2
     once the filter is on. ``ovf_rewind_bonus`` is −0.02, then −1.
     ``is_alive`` is 0, then −2, then −6. ``terminations.OVF`` ends the
     episode at 1.2 and pays ``termination_penalty`` −300. An OVF end at
-    or before 1.0 s pays 10 times that weight. From the first step the expert
+    or before 1.0 s pays 2 times that weight. From the first step the expert
     share is ``fraction_start`` and the loss weight is ``lambda_start``.
     At ``_FILTER_ON_STEP`` ``expert_fraction`` is ``fraction_on`` and the
     loss weight is ``lambda_on``. While that weight is 1 every collected
@@ -470,7 +464,7 @@ class CRIFCurriculumCfg:
     #     },
     # )
     
-    # # 600 until _FILTER_ON_STEP, then 0. Same step as the tracking penalties.
+    # # Stays at 600. A reach keeps paying the success bonus after the filter step.
     # reach_success_bonus_weight = CurrTerm(
     #     func=mdp.modify_term_cfg,
     #     params={
@@ -498,31 +492,31 @@ class CRIFCurriculumCfg:
     #     },
     # )
     
-    # Same step as cri_filter_enabled.
-    end_effector_position_tracking_weight = CurrTerm(
-        func=mdp.modify_term_cfg,
-        params={
-            "address": "rewards.end_effector_position_tracking.weight",
-            "modify_fn": mdp.reward_weight_step_by_step,
-            "modify_params": {
-                "switch_step": _FILTER_ON_STEP,
-                "initial_weight": -0.6,
-                "final_weight": 0.0,
-            },
-        },
-    )
-    end_effector_orientation_tracking_weight = CurrTerm(
-        func=mdp.modify_term_cfg,
-        params={
-            "address": "rewards.end_effector_orientation_tracking.weight",
-            "modify_fn": mdp.reward_weight_step_by_step,
-            "modify_params": {
-                "switch_step": _FILTER_ON_STEP,
-                "initial_weight": -0.3,
-                "final_weight": 0.0,
-            },
-        },
-    )
+    # # Same step as cri_filter_enabled.
+    # end_effector_position_tracking_weight = CurrTerm(
+    #     func=mdp.modify_term_cfg,
+    #     params={
+    #         "address": "rewards.end_effector_position_tracking.weight",
+    #         "modify_fn": mdp.reward_weight_step_by_step,
+    #         "modify_params": {
+    #             "switch_step": _FILTER_ON_STEP,
+    #             "initial_weight": -0.6,
+    #             "final_weight": 0.0,
+    #         },
+    #     },
+    # )
+    # end_effector_orientation_tracking_weight = CurrTerm(
+    #     func=mdp.modify_term_cfg,
+    #     params={
+    #         "address": "rewards.end_effector_orientation_tracking.weight",
+    #         "modify_fn": mdp.reward_weight_step_by_step,
+    #         "modify_params": {
+    #             "switch_step": _FILTER_ON_STEP,
+    #             "initial_weight": -0.3,
+    #             "final_weight": 0.0,
+    #         },
+    #     },
+    # )
     # −2 on a step the 0.1 scale actually sent. Same step as the filter.
     hard_scale_penalty_weight = CurrTerm(
         func=mdp.modify_term_cfg,
@@ -536,21 +530,21 @@ class CRIFCurriculumCfg:
             },
         },
     )
-    # −2 from iteration 6000, then −6 at _FILTER_ON_STEP.
-    is_alive_weight = CurrTerm(
-        func=mdp.modify_term_cfg,
-        params={
-            "address": "rewards.is_alive.weight",
-            "modify_fn": mdp.reward_weight_two_steps,
-            "modify_params": {
-                "first_step": _FIRST_STEP,
-                "second_step": _FILTER_ON_STEP,
-                "initial_weight": -0.5,
-                "mid_weight": -0.5,
-                "final_weight": -1.0,
-            },
-        },
-    )
+    # # −2 from iteration 6000, then −6 at _FILTER_ON_STEP.
+    # is_alive_weight = CurrTerm(
+    #     func=mdp.modify_term_cfg,
+    #     params={
+    #         "address": "rewards.is_alive.weight",
+    #         "modify_fn": mdp.reward_weight_two_steps,
+    #         "modify_params": {
+    #             "first_step": _FIRST_STEP,
+    #             "second_step": _FILTER_ON_STEP,
+    #             "initial_weight": -0.5,
+    #             "mid_weight": -0.5,
+    #             "final_weight": -1.0,
+    #         },
+    #     },
+    # )
     # Share and weight start at ``fraction_start`` and ``lambda_start``.
     # At the filter step they become ``fraction_on`` and ``lambda_on``.
     # ``lambda_start`` 1 puts every collected trajectory into the BC loss.
