@@ -576,7 +576,7 @@ class ovf_termination_penalty(ManagerTermBase):
         self,
         env: ManagerBasedRLEnv,
         term_keys: str | list[str] = "OVF",
-        early_s: float = 0.5,
+        early_s: float = 1.0,
         early_scale: float = 10.0,
     ) -> torch.Tensor:
         del term_keys

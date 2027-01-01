@@ -31,8 +31,8 @@ step that changes the end velocity stores ``AtMotionState(q_sent, qd_sent)``.
 A 10% step does not replace it. The observation is that prediction from the
 previous step. OVF, in training and in play, uses the larger of the stored
 CRI and that certificate peak, and ends the episode when it exceeds
-``terminations.OVF``. That termination pays ``termination_penalty`` −2000.
-An OVF end at or before 0.5 s pays 10 times that weight. The penalty reads
+``terminations.OVF``. That termination pays ``termination_penalty`` −300.
+An OVF end at or before 1.0 s pays 10 times that weight. The penalty reads
 only the OVF term, so a reach and a horizon timeout do not pay it.
 ``Episode_CRI_Filter/filtered_ovf`` stays 0.
 The episode keeps its goal until a reach. An OVF reset keeps that goal and
@@ -291,12 +291,13 @@ class CRIFRewardsCfg:
     )
     # Pays on OVF only. Reach stays a true terminal and does not pay this term.
     # Horizon timeout is time_out, so this term does not charge a miss.
-    # After 0.5 s the weight is −2000. At or before 0.5 s the term multiplies
-    # that weight by 10.
+    # After 1.0 s the weight is −300. At or before 1.0 s the term multiplies
+    # that weight by 10. −300 makes the late paid cost larger than the
+    # remaining is_alive cost of a 15 s attempt.
     termination_penalty = RewTerm(
         func=mdp.ovf_termination_penalty,
-        weight=-200.0,
-        params={"term_keys": "OVF", "early_s": 1.0, "early_scale": 10.0},
+        weight=-300.0,
+        params={"term_keys": "OVF", "early_s": 3.0, "early_scale": 10.0},
     )
     # −0.1 until _FILTER_ON_STEP, then 0.
     action_rate = RewTerm(func=mdp.action_rate_l2_clamped, weight=-0.01)
@@ -421,8 +422,8 @@ class CRIFCurriculumCfg:
     penalties go to 0. ``action_rate`` goes to 0, and a 10% step pays −2
     once the filter is on. ``ovf_rewind_bonus`` is −0.02, then −1.
     ``is_alive`` is 0, then −2, then −6. ``terminations.OVF`` ends the
-    episode at 1.2 and pays ``termination_penalty`` −2000. An OVF end at
-    or before 0.5 s pays 10 times that weight. From the first step the expert
+    episode at 1.2 and pays ``termination_penalty`` −300. An OVF end at
+    or before 1.0 s pays 10 times that weight. From the first step the expert
     share is ``fraction_start`` and the loss weight is ``lambda_start``.
     At ``_FILTER_ON_STEP`` ``expert_fraction`` is ``fraction_on`` and the
     loss weight is ``lambda_on``. While that weight is 1 every collected
@@ -558,7 +559,7 @@ class CRIFCurriculumCfg:
                 "second_step": _FILTER_ON_STEP,
                 "initial_weight": -0.5,
                 "mid_weight": -0.5,
-                "final_weight": -2.0,
+                "final_weight": -1.0,
             },
         },
     )

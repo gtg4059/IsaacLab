@@ -16,7 +16,7 @@ nearest spline sample. After the path the loss holds ``q_reach``.
 The time loss is the path-progress lag behind a clock faster than the
 spline, times a gain that exceeds the ``is_alive`` cost of that delay.
 The clock is episode elapsed time. An OVF peak above 1.2 ends the episode
-and pays ``termination_penalty`` −2000. An OVF end at or before 0.5 s pays
+and pays ``termination_penalty`` −300. An OVF end at or before 1.0 s pays
 10 times that weight. A timeout still enters the time loss and pays no
 miss penalty.
 """
