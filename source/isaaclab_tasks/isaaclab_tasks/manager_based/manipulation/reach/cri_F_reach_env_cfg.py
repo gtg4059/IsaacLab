@@ -425,8 +425,8 @@ class CRIFCurriculumCfg:
     stay in the update. The expert command follows the c-spline
     sample, the mask stays on until the episode resets, and each path has
     the same weight. Below weight 1 a reach and a timeout both enter the
-    path loss. An OVF end drops that episode from the path loss. A
-    timeout still enters the time loss and the speed loss.
+    path loss. An OVF end stays out of the path loss and enters the OVF
+    loss. A timeout still enters the time loss and the speed loss.
     The angle target is one sample ahead of the floor
     sample. A late arm keeps that same floor-plus-one angle. On both
     plants the path loss matches ``q``.

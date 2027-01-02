@@ -177,6 +177,9 @@ class ArticulationData:
         self._cri_filter_cri_out: torch.Tensor | None = None
         # Forward of the policy command, before the filter replaces it.
         self._cri_filter_raw: torch.Tensor | None = None
+        # Peak of that forward. Reset does not clear it, so the step after a
+        # termination can still read the command that ended the episode.
+        self._cri_bc_peak: torch.Tensor | None = None
         self._cri_filter_qd_cmd: torch.Tensor | None = None
         self._cri_filter_qd_rl: torch.Tensor | None = None
         # Joint position the last filter call actually forwarded.
@@ -2758,11 +2761,21 @@ class ArticulationData:
             self._cri_filter_raw = raw.clone()
         else:
             self._cri_filter_raw.copy_(raw)
+        peak = self._cri_row_peak(raw, int(raw.shape[0])).to(dtype=torch.float32)
+        if self._cri_bc_peak is None or self._cri_bc_peak.shape != peak.shape:
+            self._cri_bc_peak = peak.clone()
+        else:
+            self._cri_bc_peak.copy_(peak)
 
     @property
     def cri_filter_raw(self) -> torch.Tensor | None:
         """CRI of the unfiltered policy command. None until the first filter call."""
         return self._cri_filter_raw
+
+    @property
+    def cri_bc_peak(self) -> torch.Tensor | None:
+        """Peak CRI of the last policy command. Survives the episode reset."""
+        return self._cri_bc_peak
 
     @property
     def cri_filter_pre(self) -> torch.Tensor:

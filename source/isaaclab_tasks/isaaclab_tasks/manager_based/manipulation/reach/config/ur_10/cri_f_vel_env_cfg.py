@@ -28,8 +28,9 @@ The time loss is the path-progress lag behind a clock faster than the
 spline, times a gain that exceeds the ``is_alive`` cost of that delay.
 The clock is episode elapsed time. An OVF peak above 1.2 ends the episode
 and pays ``termination_penalty`` −300. An OVF end at or before 1.0 s pays
-2 times that weight. A timeout still enters the path loss, the time
-loss, and the speed loss and pays no miss penalty.
+2 times that weight. That episode stays out of the path loss and enters
+the behavior-cloning OVF loss. A timeout still enters the path loss, the
+time loss, and the speed loss and pays no miss penalty.
 """
 
 from isaaclab.utils import configclass
@@ -84,8 +85,9 @@ class UR10CRIFVelReachEnvCfg(UR10CRIFReachEnvCfg):
         # 0.05 rad of q_reach the floor turns off and a joint speed
         # above 0.20 rad/s pays. The time loss is the path-progress lag
         # behind a clock faster than the spline. Episode elapsed is the
-        # BC clock. An OVF end stops that episode. A timeout still
-        # enters the path loss, the time loss, and the speed loss.
+        # BC clock. An OVF end stops that episode and enters the OVF
+        # loss. A timeout still enters the path loss, the time loss,
+        # and the speed loss.
         self.commands.ee_pose.expert_fraction = 0.2
 
 

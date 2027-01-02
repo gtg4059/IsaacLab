@@ -22,8 +22,8 @@ and ``tau`` keep the next-sample index. A late arm keeps that same
 floor-plus-one angle. The mask stays on until the episode resets. ExpertPPO
 computes the behavior-cloning path loss on trajectories that reach or
 time out, except when the expert weight is 1. Then every collected
-trajectory enters that loss. An OVF end drops that episode from the
-path loss. Past the last
+trajectory enters that loss. An OVF end stays out of the path loss and
+enters the OVF loss. Past the last
 command, the target is ``q_reach``, the joint angle at the end of the
 path. ``qd = 0`` only after the arm is at ``q_reach``.
 A rollback to the spawn pose selects sample 0 again.

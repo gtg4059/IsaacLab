@@ -35,10 +35,13 @@ episode. The actor and the critic do not read the expert group.
 
 When the expert weight is below 1, a reach and a timeout both enter the
 path loss, the ee_link loss, the time loss, and the speed loss. An OVF
-end drops that episode from the path loss. Steps of an episode that is
-still running wait until that episode ends. When the expert weight is 1,
-every collected trajectory enters the behavior-cloning loss. The reward
-losses stay in the update.
+end stays out of those four losses. That episode enters the OVF loss:
+a step whose command CRI is above 0.96 pays while the actor still
+repeats that command, and the pay falls as the actor leaves it. An OVF
+end at or before 1.0 s pays 2 times that term. Steps of an episode that
+is still running wait until that episode ends. When the expert weight
+is 1, every collected trajectory enters the behavior-cloning loss. The
+reward losses stay in the update.
 
 Each update also logs ``expert_bc_ratio``, the median time multiple of
 those BC trajectories versus the spline. A reach uses duration / spline
@@ -47,7 +50,9 @@ the implied time to finish at the observed pace. The ratio is 1 when the
 trajectory matches the spline time. A ratio below 1 is faster than the
 spline. ``expert_bc_time`` stays the path-progress lag. ``expert_bc_ee``
 is the scaled ee_link term. ``expert_bc_ee_share`` is that term divided
-by the behavior-cloning sum.
+by the path, ee_link, time, and speed sum. ``expert_bc_ovf`` is the OVF
+term added after that share. ``OVF_BC_GAIN`` 13 puts that term above the
+late ``expert_bc_time`` of the 15-05-20 run.
 """
 
 from __future__ import annotations
@@ -101,6 +106,19 @@ EE_ANG_STD = EE_POS_STD
 # The live values are ``command.cfg.expert_bc_time_gain`` and
 # ``command.cfg.expert_bc_ee_gain``. These constants are the fallback.
 EE_BC_SHARE = 0.30
+# Soft line of the OVF behavior-cloning term. Below this CRI the step pays 0.
+OVF_BC_LINE = 0.96
+# Hard OVF line. The excess from OVF_BC_LINE to this line is scaled to 1.
+OVF_BC_LIMIT = 1.2
+# rad/s. A command this far from the collected OVF command keeps 1/e of the pay.
+OVF_BC_STD = 0.5
+# An OVF end at or before this episode time pays OVF_BC_EARLY_SCALE.
+OVF_BC_EARLY_S = 1.0
+OVF_BC_EARLY_SCALE = 2.0
+# Multiplies the OVF term before it joins the behavior-cloning sum.
+# Checkpoint 28500, gain 1: local OVF loss 0.1133. Late log time loss 1.3831.
+# 13 * 0.1133 = 1.472, above that time loss, so a slow reach stays cheaper than OVF.
+OVF_BC_GAIN = 13.0
 
 
 def reached_trajectory_step_mask(
@@ -153,9 +171,10 @@ class ExpertPPO(PPO):
     ) -> None:
         """Record the PPO step, then keep the episode for a later reach check."""
         step_obs = self.transition.observations
+        step_action = self.transition.actions
         super().process_env_step(obs, rewards, dones, extras)
         if step_obs is not None:
-            self._gate_expert_bc(step_obs, dones)
+            self._gate_expert_bc(step_obs, dones, step_action)
 
     def update(self) -> dict[str, float]:  # noqa: C901
         mean_value_loss = 0.0
@@ -167,6 +186,7 @@ class ExpertPPO(PPO):
         mean_bc_ee_share = 0.0
         mean_bc_time = 0.0
         mean_bc_speed = 0.0
+        mean_bc_ovf = 0.0
         mean_rnd_loss = 0.0 if self.rnd else None
         mean_symmetry_loss = 0.0 if self.symmetry else None
         lam, ratio = self._expert_lambda()
@@ -176,9 +196,12 @@ class ExpertPPO(PPO):
         else:
             bc_obs = self._reached_bc_obs()
             timeout_obs = self._timeout_bc_obs()
+        ovf_obs, ovf_action, ovf_cri, ovf_scale = self._ovf_bc_batch()
         bc_steps = 0 if bc_obs is None else int(bc_obs.batch_size[0])
         if timeout_obs is not None:
             bc_steps += int(timeout_obs.batch_size[0])
+        if ovf_obs is not None:
+            bc_steps += int(ovf_obs.batch_size[0])
 
         if self.actor.is_recurrent or self.critic.is_recurrent:
             generator = self.storage.recurrent_mini_batch_generator(self.num_mini_batches, self.num_learning_epochs)
@@ -250,7 +273,9 @@ class ExpertPPO(PPO):
                 value_loss = (batch.returns - values).pow(2).mean()
 
             loss = surrogate_loss + self.value_loss_coef * value_loss - self.entropy_coef * entropy.mean()
-            bc_loss = self._expert_bc_on_reached(bc_obs, lam, timeout_obs)
+            bc_loss = self._expert_bc_on_reached(
+                bc_obs, lam, timeout_obs, ovf_obs, ovf_action, ovf_cri, ovf_scale
+            )
             if lam > 0.0:
                 loss = loss + lam * bc_loss
 
@@ -303,6 +328,7 @@ class ExpertPPO(PPO):
             mean_bc_ee_share += float(getattr(self, "_last_bc_ee_share", 0.0))
             mean_bc_time += float(getattr(self, "_last_bc_time", 0.0))
             mean_bc_speed += float(getattr(self, "_last_bc_speed", 0.0))
+            mean_bc_ovf += float(getattr(self, "_last_bc_ovf", 0.0))
             if mean_rnd_loss is not None:
                 mean_rnd_loss += rnd_loss.item()
             if mean_symmetry_loss is not None:
@@ -318,6 +344,7 @@ class ExpertPPO(PPO):
         mean_bc_ee_share /= num_updates
         mean_bc_time /= num_updates
         mean_bc_speed /= num_updates
+        mean_bc_ovf /= num_updates
         if mean_rnd_loss is not None:
             mean_rnd_loss /= num_updates
         if mean_symmetry_loss is not None:
@@ -325,6 +352,10 @@ class ExpertPPO(PPO):
         self.storage.clear()
         self._bc_ready = []
         self._bc_timeout = []
+        self._bc_ovf = []
+        self._bc_ovf_action = []
+        self._bc_ovf_cri = []
+        self._bc_ovf_scale = []
         bc_ratio, bc_ratio_reach = self._bc_time_ratios()
         self._bc_ratio_reach = []
         self._bc_ratio_timeout = []
@@ -339,6 +370,7 @@ class ExpertPPO(PPO):
             "expert_bc_ee_share": mean_bc_ee_share,
             "expert_bc_time": mean_bc_time,
             "expert_bc_speed": mean_bc_speed,
+            "expert_bc_ovf": mean_bc_ovf,
             "expert_bc_ratio": bc_ratio,
             "expert_bc_ratio_reach": bc_ratio_reach,
             "expert_lambda": lam,
@@ -376,21 +408,28 @@ class ExpertPPO(PPO):
             return 1.0 - 1.0e-6
         return share
 
-    def _gate_expert_bc(self, step_obs: TensorDict, dones: torch.Tensor) -> None:
-        """Hold this episode until it reaches or times out.
+    def _gate_expert_bc(
+        self, step_obs: TensorDict, dones: torch.Tensor, step_action: torch.Tensor | None
+    ) -> None:
+        """Hold this episode until it reaches, times out, or ends in OVF.
 
         A reach and a timeout keep the path loss, the time loss, and the
-        speed loss. An OVF end drops the pending path trajectory.
+        speed loss. An OVF end keeps the episode for the OVF loss and
+        leaves the path losses.
         """
         command = self.spline_command
         if command is None:
             return
         self._ensure_bc_buffers(step_obs)
-        self._append_bc_pending(step_obs)
+        self._append_bc_pending(step_obs, step_action)
         reached, timed_out = self._reach_and_timeout(command._env, dones)
-        failed = timed_out | ((dones.to(device=self.device).reshape(-1) > 0) & ~reached)
+        done = dones.to(device=self.device).reshape(-1) > 0
+        ovf = self._ovf_end(command._env, done, reached, timed_out)
+        failed = timed_out | (done & ~reached)
         if bool(timed_out.any()):
             self._flush_timeout_trajectory(timed_out)
+        if bool(ovf.any()):
+            self._flush_ovf_trajectory(ovf)
         if bool(failed.any()):
             self._bc_pending_len[failed] = 0
         if bool(reached.any()):
@@ -410,20 +449,52 @@ class ExpertPPO(PPO):
         }
         self._bc_pending = TensorDict(data, batch_size=[max_len, num_envs], device=self.device)
         self._bc_pending_len = torch.zeros(num_envs, device=self.device, dtype=torch.long)
+        self._bc_pending_action = torch.zeros(max_len, num_envs, 6, device=self.device).clone()
+        self._bc_pending_cri = torch.zeros(max_len, num_envs, device=self.device).clone()
         self._bc_max_len = max_len
         self._bc_ready: list[TensorDict] = []
         self._bc_timeout: list[TensorDict] = []
+        self._bc_ovf: list[TensorDict] = []
+        self._bc_ovf_action: list[torch.Tensor] = []
+        self._bc_ovf_cri: list[torch.Tensor] = []
+        self._bc_ovf_scale: list[torch.Tensor] = []
         self._bc_ratio_reach: list[torch.Tensor] = []
         self._bc_ratio_timeout: list[torch.Tensor] = []
 
-    def _append_bc_pending(self, step_obs: TensorDict) -> None:
+    def _append_bc_pending(self, step_obs: TensorDict, step_action: torch.Tensor | None) -> None:
         pending_len = self._bc_pending_len
         if bool((pending_len >= self._bc_max_len).any()):
             raise RuntimeError("Expert BC trajectory is longer than the episode.")
         env_ids = torch.arange(pending_len.shape[0], device=self.device)
         for key, value in step_obs.items():
             self._bc_pending[key][pending_len, env_ids] = value.to(device=self.device)
+        if step_action is not None:
+            action = step_action.to(device=self.device)
+            if action.shape[-1] != 6:
+                raise RuntimeError(f"Expert BC action width is {action.shape[-1]}, expected 6.")
+            self._bc_pending_action[pending_len, env_ids] = action
+        self._bc_pending_cri[pending_len, env_ids] = self._command_cri_peak()
         self._bc_pending_len = pending_len + 1
+
+    def _command_cri_peak(self) -> torch.Tensor:
+        """Peak CRI of the command that just ran. Reset does not clear this cache."""
+        env = self.spline_command._env
+        peak = getattr(env.scene["robot"].data, "cri_bc_peak", None)
+        count = int(env.num_envs)
+        if not isinstance(peak, torch.Tensor) or peak.numel() != count:
+            return torch.zeros(count, device=self.device)
+        return peak.to(device=self.device, dtype=torch.float32).reshape(-1)
+
+    def _ovf_end(
+        self, env, done: torch.Tensor, reached: torch.Tensor, timed_out: torch.Tensor
+    ) -> torch.Tensor:
+        """Done envs whose OVF term fired, excluding a reach and a timeout."""
+        ovf = done & ~reached & ~timed_out
+        term = getattr(env, "termination_manager", None)
+        names = getattr(term, "active_terms", None)
+        if term is not None and names is not None and "OVF" in names:
+            ovf = ovf & term.get_term("OVF").to(device=self.device).reshape(-1)
+        return ovf
 
     def _reach_and_timeout(self, env, dones: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         done = dones.to(device=self.device).reshape(-1) > 0
@@ -463,6 +534,48 @@ class ExpertPPO(PPO):
     def _flush_timeout_trajectory(self, timed_out: torch.Tensor) -> None:
         self._record_bc_time_ratios(timed_out, finished=False)
         self._flush_pending(timed_out, self._bc_timeout)
+
+    def _flush_ovf_trajectory(self, ovf: torch.Tensor) -> None:
+        """Keep the OVF episode's command, CRI, and early scale. The path losses stay off."""
+        max_steps = int(self._bc_pending_len.max().item())
+        if max_steps <= 0:
+            self._bc_pending_len[ovf] = 0
+            return
+        valid = reached_trajectory_step_mask(self._bc_pending_len, ovf, max_steps)
+        if not bool(valid.any()):
+            self._bc_pending_len[ovf] = 0
+            return
+        flat = valid.reshape(-1)
+        num_envs = int(self._bc_pending_len.shape[0])
+        action = self._bc_pending_action[:max_steps].reshape(max_steps * num_envs, 6)
+        cri = self._bc_pending_cri[:max_steps].reshape(max_steps * num_envs)
+        scale = self._ovf_env_scale(ovf).unsqueeze(0).expand(max_steps, num_envs).reshape(max_steps * num_envs)
+        self._bc_ovf_action.append(action[flat].clone())
+        self._bc_ovf_cri.append(cri[flat].clone())
+        self._bc_ovf_scale.append(scale[flat].clone())
+        self._flush_pending(ovf, self._bc_ovf)
+
+    def _ovf_env_scale(self, ovf: torch.Tensor) -> torch.Tensor:
+        """2 when that OVF end is at or before 1.0 s, else 1. Other envs stay 1."""
+        scale = torch.ones(ovf.shape[0], device=self.device)
+        env_ids = ovf.nonzero(as_tuple=False).flatten()
+        if env_ids.numel() == 0:
+            return scale
+        lengths = self._bc_pending_len[env_ids]
+        live = lengths > 0
+        if not bool(live.any()):
+            return scale
+        env_ids = env_ids[live]
+        lengths = lengths[live]
+        expert = self._bc_pending["expert"][lengths - 1, env_ids]
+        elapsed = expert[:, EXPERT_ELAPSED_INDEX] + float(self.spline_command._step_dt)
+        early = torch.where(
+            elapsed <= OVF_BC_EARLY_S,
+            scale.new_tensor(OVF_BC_EARLY_SCALE),
+            scale.new_tensor(1.0),
+        )
+        scale[env_ids] = early
+        return scale
 
     def _record_bc_time_ratios(self, done: torch.Tensor, finished: bool) -> None:
         """Store one time multiple per flushed BC trajectory."""
@@ -541,6 +654,18 @@ class ExpertPPO(PPO):
     def _timeout_bc_obs(self) -> TensorDict | None:
         return self._cat_ready(getattr(self, "_bc_timeout", None))
 
+    def _ovf_bc_batch(
+        self,
+    ) -> tuple[TensorDict | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+        """OVF observations and the command, CRI, and early scale stored with them."""
+        obs = self._cat_ready(getattr(self, "_bc_ovf", None))
+        actions = getattr(self, "_bc_ovf_action", None)
+        cris = getattr(self, "_bc_ovf_cri", None)
+        scales = getattr(self, "_bc_ovf_scale", None)
+        if obs is None or not actions or not cris or not scales:
+            return None, None, None, None
+        return obs, torch.cat(actions, dim=0), torch.cat(cris, dim=0), torch.cat(scales, dim=0)
+
     def _forward_bc_obs(self, bc_obs: TensorDict) -> TensorDict:
         # Reached trajectories and a lambda-1 rollout can still be inference
         # tensors. Clone before the actor forward and the BC loss.
@@ -550,14 +675,22 @@ class ExpertPPO(PPO):
         return bc_obs
 
     def _expert_bc_on_reached(
-        self, bc_obs: TensorDict | None, lam: float, timeout_obs: TensorDict | None = None
+        self,
+        bc_obs: TensorDict | None,
+        lam: float,
+        timeout_obs: TensorDict | None = None,
+        ovf_obs: TensorDict | None = None,
+        ovf_action: torch.Tensor | None = None,
+        ovf_cri: torch.Tensor | None = None,
+        ovf_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        if lam <= 0.0 or (bc_obs is None and timeout_obs is None):
+        if lam <= 0.0 or (bc_obs is None and timeout_obs is None and ovf_obs is None):
             self._last_bc_path = 0.0
             self._last_bc_ee = 0.0
             self._last_bc_ee_share = 0.0
             self._last_bc_time = 0.0
             self._last_bc_speed = 0.0
+            self._last_bc_ovf = 0.0
             return self.actor.output_mean.sum() * 0.0
         path_loss = self.actor.output_mean.sum() * 0.0
         path_num = path_loss
@@ -594,27 +727,53 @@ class ExpertPPO(PPO):
                 ee_den = ee_den + weight
                 time_den = time_den + weight
                 speed_den = speed_den + weight
+        ovf_loss = self._expert_bc_ovf(ovf_obs, ovf_action, ovf_cri, ovf_scale)
         if float(time_den) <= 0.0:
             self._last_bc_path = 0.0
             self._last_bc_ee = 0.0
             self._last_bc_ee_share = 0.0
             self._last_bc_time = 0.0
             self._last_bc_speed = 0.0
-            return path_loss
+            self._last_bc_ovf = float(ovf_loss.detach())
+            return ovf_loss
         path_loss = path_num / path_den
         ee_raw = ee_num / ee_den
         time_loss = time_num / time_den
         speed_loss = speed_num / speed_den
         other = path_loss + time_loss + speed_loss
         ee_loss = _scale_ee_bc_share(ee_raw, other, self._bc_ee_gain())
-        total = other + ee_loss
-        share = torch.where(total.detach() > 0.0, ee_loss.detach() / total.detach(), total.detach() * 0.0)
+        total = other + ee_loss + ovf_loss
+        path_sum = other + ee_loss
+        share = torch.where(
+            path_sum.detach() > 0.0, ee_loss.detach() / path_sum.detach(), path_sum.detach() * 0.0
+        )
         self._last_bc_path = float(path_loss.detach())
         self._last_bc_ee = float(ee_loss.detach())
         self._last_bc_ee_share = float(share)
         self._last_bc_time = float(time_loss.detach())
         self._last_bc_speed = float(speed_loss.detach())
+        self._last_bc_ovf = float(ovf_loss.detach())
         return total
+
+    def _expert_bc_ovf(
+        self,
+        ovf_obs: TensorDict | None,
+        ovf_action: torch.Tensor | None,
+        ovf_cri: torch.Tensor | None,
+        ovf_scale: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Mean OVF pay on the kept OVF steps. Zero when this collection has none."""
+        zero = self.actor.output_mean.sum() * 0.0
+        if ovf_obs is None or ovf_action is None or ovf_cri is None or ovf_scale is None:
+            return zero
+        ovf_obs = self._forward_bc_obs(ovf_obs)
+        err, mask = self._ovf_bc_terms(
+            ovf_obs, ovf_action, ovf_cri, ovf_scale, int(ovf_obs.batch_size[0])
+        )
+        weight = mask.sum()
+        if float(weight) <= 0.0:
+            return zero
+        return (err * mask).sum() / weight
 
     def _expert_bc_terms(self, observations, original_batch_size: int):
         expert = observations.get("expert") if hasattr(observations, "get") else None
@@ -666,6 +825,71 @@ class ExpertPPO(PPO):
             command, q, q_pred, qd_end, path, hold, q_target, elapsed, spline_time, dt
         )
         return q_err, e_err, t_err, s_err, mask
+
+    def _ovf_bc_terms(
+        self,
+        observations,
+        collected_action: torch.Tensor,
+        cri: torch.Tensor,
+        scale: torch.Tensor,
+        original_batch_size: int,
+    ):
+        """OVF pay of the actor command against the command that was collected."""
+        expert = observations.get("expert") if hasattr(observations, "get") else None
+        command = self.spline_command
+        empty = torch.zeros(original_batch_size, device=self.device)
+        if expert is None or command is None:
+            return empty, empty
+        expert = expert[:original_batch_size]
+        qd = expert[:, 6:12].detach()
+        mask = expert[:, EXPERT_MASK_INDEX].detach()
+        mean = self.actor.output_mean[:original_batch_size]
+        if mean.shape[-1] != 6:
+            raise RuntimeError(f"Actor mean width is {mean.shape[-1]}, expected 6.")
+        check = getattr(command, "_check_scale", None)
+        if callable(check) and getattr(command, "_actions", None) is not None:
+            check()
+        dt = float(command._step_dt)
+        qd_actor = _command_qd_end(command, mean, qd, dt)
+        qd_collected = _command_qd_end(command, collected_action[:original_batch_size].detach(), qd, dt)
+        err = ovf_bc_step_loss(qd_actor, qd_collected, cri[:original_batch_size], scale[:original_batch_size])
+        return err, mask
+
+
+def _command_qd_end(command, action: torch.Tensor, qd: torch.Tensor, dt: float) -> torch.Tensor:
+    """Joint speed at the end of this command, clipped to the speed limit."""
+    velocity = bool(getattr(command, "_expert_velocity_command", False))
+    if velocity:
+        qd_end = action * float(command._command_scale)
+    else:
+        qd_end = qd + action * float(command._action_scale) * dt
+    limit = getattr(command, "_expert_speed_limit", None)
+    if isinstance(limit, torch.Tensor):
+        limit = limit.detach().clone()
+        qd_end = torch.maximum(torch.minimum(qd_end, limit), -limit)
+    return qd_end
+
+
+def ovf_bc_step_loss(
+    qd_actor: torch.Tensor,
+    qd_collected: torch.Tensor,
+    cri: torch.Tensor,
+    scale: torch.Tensor,
+) -> torch.Tensor:
+    """OVF pay of one collected step.
+
+    ``y = 0`` at or below ``OVF_BC_LINE``. Above it, the CRI excess up to
+    ``OVF_BC_LIMIT`` is scaled to 1. The pay is that excess times
+    ``exp(-gap / OVF_BC_STD)``, where ``gap`` is the mean joint-speed
+    distance from the actor command to the collected command. ``scale``
+    is 2 on an OVF end at or before 1.0 s. ``OVF_BC_GAIN`` multiplies
+    the result.
+    """
+    span = max(OVF_BC_LIMIT - OVF_BC_LINE, 1.0e-6)
+    excess = ((cri - OVF_BC_LINE) / span).clamp(min=0.0, max=1.0)
+    gap = (qd_actor - qd_collected).abs().mean(dim=-1)
+    copy = torch.exp(-gap / OVF_BC_STD)
+    return OVF_BC_GAIN * excess * copy * scale
 
 
 def _hold_reach_mask(
