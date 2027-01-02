@@ -12,11 +12,10 @@ the path index, the angle-target sample, the episode elapsed time, and
 the spline duration. On both plants the path loss matches the joint
 angle ``q``.
 The path loss is the joint L2 from the one-step predicted pose to the
-nearest spline sample. The ee_link term is ``1 - exp(-pos / 0.15) *
-exp(-ang / 0.15)``. The 1/e widths are three times the reach gates
-0.05 m and 0.05 rad, so the term starts to change once both errors
-enter that 3x box. That term is scaled to ``expert_bc_ee_gain`` of
-the behavior-cloning sum. The time lag is multiplied by
+nearest spline sample. The ee_link term is ``1 - exp(-pos / σ) *
+exp(-ang / σ)`` with ``σ = 0.1 / -ln(0.9)``. At the reach gates
+0.05 m and 0.05 rad the raw loss is 0.1. That term is scaled to
+``expert_bc_ee_gain`` of the behavior-cloning sum. The time lag is multiplied by
 ``expert_bc_time_gain``. On the path the ee_link target
 is the nearest spline sample. After the path the joint hold is off and
 the ee_link target is the pose of ``q_reach``. A late arm whose packed
@@ -53,6 +52,8 @@ by the behavior-cloning sum.
 
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn as nn
 from tensordict import TensorDict
@@ -87,10 +88,15 @@ PATH_ON_GATE = 0.10
 NEAR_REACH_SPEED = 0.20
 # Speed shortfall is rad/s. Gain 0.25 keeps a 0.5 rad/s shortfall below a 0.5 rad path error.
 SPEED_GAIN = 0.25
-# 1/e of the position kernel, in m. Three times the reach position gate.
-EE_POS_STD = 0.15
-# 1/e of the orientation kernel, in rad. Three times the reach angle gate.
-EE_ANG_STD = 0.15
+# Reach position gate, in m.
+REACH_POS_GATE = 0.05
+# Reach orientation gate, in rad.
+REACH_ANG_GATE = 0.05
+# Raw ee_link loss when both errors sit on the reach gates.
+EE_GATE_LOSS = 0.1
+# 1/e widths. exp(-(0.05 + 0.05) / std) = 0.9, so the gate loss is 0.1.
+EE_POS_STD = (REACH_POS_GATE + REACH_ANG_GATE) / (-math.log(1.0 - EE_GATE_LOSS))
+EE_ANG_STD = EE_POS_STD
 # Share of the behavior-cloning sum assigned to the ee_link term.
 # The live values are ``command.cfg.expert_bc_time_gain`` and
 # ``command.cfg.expert_bc_ee_gain``. These constants are the fallback.
@@ -730,8 +736,8 @@ def _path_ee_loss(
 ) -> torch.Tensor:
     """ee_link exponential loss of ``q_pred``.
 
-    The reward is ``exp(-pos / 0.15) * exp(-ang / 0.15)``. The 1/e
-    widths are three times the reach gates. The loss is
+    The reward is ``exp(-pos / σ) * exp(-ang / σ)``. ``σ`` is chosen so
+    the loss is 0.1 at the reach gates 0.05 m and 0.05 rad. The loss is
     ``1 - reward``. On the path the target is the nearest spline sample.
     Hold and hold-late use the ee_link pose of ``q_reach``.
     """
