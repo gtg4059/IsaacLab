@@ -51,8 +51,8 @@ trajectory matches the spline time. A ratio below 1 is faster than the
 spline. ``expert_bc_time`` stays the path-progress lag. ``expert_bc_ee``
 is the scaled ee_link term. ``expert_bc_ee_share`` is that term divided
 by the path, ee_link, time, and speed sum. ``expert_bc_ovf`` is the OVF
-term added after that share. ``OVF_BC_GAIN`` 13 puts that term above the
-late ``expert_bc_time`` of the 15-05-20 run.
+term added after that share. ``OVF_BC_GAIN`` is 1. An early OVF step
+pays at most 2.
 """
 
 from __future__ import annotations
@@ -116,9 +116,10 @@ OVF_BC_STD = 0.5
 OVF_BC_EARLY_S = 1.0
 OVF_BC_EARLY_SCALE = 2.0
 # Multiplies the OVF term before it joins the behavior-cloning sum.
-# Checkpoint 28500, gain 1: local OVF loss 0.1133. Late log time loss 1.3831.
-# 13 * 0.1133 = 1.472, above that time loss, so a slow reach stays cheaper than OVF.
-OVF_BC_GAIN = 13.0
+# Run 20-41-14 used gain 13. From step 27183 the penalty locked at -2.50,
+# the early-OVF ceiling -40 / 16 s, and expert_bc_ovf locked at 26 = 13 * 2.
+# Gain 1 keeps that ceiling at 2, beside the healthy BC sum near 3.2.
+OVF_BC_GAIN = 1.0
 
 
 def reached_trajectory_step_mask(
