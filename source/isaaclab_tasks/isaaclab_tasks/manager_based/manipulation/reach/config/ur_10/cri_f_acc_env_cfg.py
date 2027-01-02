@@ -35,7 +35,11 @@ class UR10CRIFAccReachEnvCfg(UR10CRIFReachEnvCfg):
         # target is one sample ahead of the floor sample. A late arm keeps
         # that same floor-plus-one angle. The path loss is the joint L2
         # from the one-step predicted pose to the nearest spline sample.
-        # After the path the loss holds q_reach.
+        # The ee_link term is an exponential pose reward converted to a
+        # loss, scaled to 30% of the behavior-cloning sum. On
+        # the path the ee_link target is the nearest spline sample. After
+        # the path the joint hold is off and the ee_link target is the
+        # pose of q_reach.
         self.commands.ee_pose.expert_fraction = 0.2
 
 

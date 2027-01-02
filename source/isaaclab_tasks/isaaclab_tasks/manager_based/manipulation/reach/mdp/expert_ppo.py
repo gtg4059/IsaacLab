@@ -12,9 +12,14 @@ the path index, the angle-target sample, the episode elapsed time, and
 the spline duration. On both plants the path loss matches the joint
 angle ``q``.
 The path loss is the joint L2 from the one-step predicted pose to the
-nearest spline sample. After the path the hold loss is the joint L2 to
-``q_reach``. A late arm whose packed target is already ``q_reach`` keeps
-that hold loss. On the path the speed loss is the per-joint shortfall of
+nearest spline sample. The ee_link term is ``1 - exp(-pos / 0.05) *
+exp(-ang / 0.05)``, so the reward rises exponentially as the pose
+approaches the target. That term is scaled to ``expert_bc_ee_gain`` of
+the behavior-cloning sum. The time lag is multiplied by
+``expert_bc_time_gain``. On the path the ee_link target
+is the nearest spline sample. After the path the joint hold is off and
+the ee_link target is the pose of ``q_reach``. A late arm whose packed
+target is already ``q_reach`` keeps that ee_link hold. On the path the speed loss is the per-joint shortfall of
 the signed ``qd_end`` below the nearest-sample table ``qd``, and only
 while the current pose is within ``PATH_ON_GATE`` of that path. A faster
 command in the same direction pays 0. After the path, while the joint
@@ -29,18 +34,20 @@ episode elapsed time. An OVF peak above the termination line ends the
 episode. The actor and the critic do not read the expert group.
 
 When the expert weight is below 1, a reach and a timeout both enter the
-path loss, the time loss, and the speed loss. An OVF end drops that
-episode from the path loss. Steps of an episode that is still running
-wait until that episode ends. When the expert weight is 1, every
-collected trajectory enters the behavior-cloning loss. The reward losses
-stay in the update.
+path loss, the ee_link loss, the time loss, and the speed loss. An OVF
+end drops that episode from the path loss. Steps of an episode that is
+still running wait until that episode ends. When the expert weight is 1,
+every collected trajectory enters the behavior-cloning loss. The reward
+losses stay in the update.
 
 Each update also logs ``expert_bc_ratio``, the median time multiple of
 those BC trajectories versus the spline. A reach uses duration / spline
 duration. A timeout uses duration / (path progress × spline duration),
 the implied time to finish at the observed pace. The ratio is 1 when the
 trajectory matches the spline time. A ratio below 1 is faster than the
-spline. ``expert_bc_time`` stays the path-progress lag.
+spline. ``expert_bc_time`` stays the path-progress lag. ``expert_bc_ee``
+is the scaled ee_link term. ``expert_bc_ee_share`` is that term divided
+by the behavior-cloning sum.
 """
 
 from __future__ import annotations
@@ -59,6 +66,7 @@ from isaaclab_tasks.manager_based.manipulation.reach.mdp.spline_expert import (
     EXPERT_PATH_INDEX,
     EXPERT_SPLINE_TIME_INDEX,
 )
+from isaaclab_tasks.manager_based.manipulation.reach.mdp.ur10_analytical_ik import ur10_ee_pose
 
 # Clock faster than the spline. 0.85 asks the pose to finish in 85% of spline time.
 TIME_SCALE = 0.85
@@ -78,6 +86,14 @@ PATH_ON_GATE = 0.10
 NEAR_REACH_SPEED = 0.20
 # Speed shortfall is rad/s. Gain 0.25 keeps a 0.5 rad/s shortfall below a 0.5 rad path error.
 SPEED_GAIN = 0.25
+# 1/e of the position kernel, in m. Matches the reach position gate.
+EE_POS_STD = 0.05
+# 1/e of the orientation kernel, in rad. Matches the reach angle gate.
+EE_ANG_STD = 0.05
+# Share of the behavior-cloning sum assigned to the ee_link term.
+# The live values are ``command.cfg.expert_bc_time_gain`` and
+# ``command.cfg.expert_bc_ee_gain``. These constants are the fallback.
+EE_BC_SHARE = 0.30
 
 
 def reached_trajectory_step_mask(
@@ -140,6 +156,8 @@ class ExpertPPO(PPO):
         mean_entropy = 0.0
         mean_bc_loss = 0.0
         mean_bc_path = 0.0
+        mean_bc_ee = 0.0
+        mean_bc_ee_share = 0.0
         mean_bc_time = 0.0
         mean_bc_speed = 0.0
         mean_rnd_loss = 0.0 if self.rnd else None
@@ -274,6 +292,8 @@ class ExpertPPO(PPO):
             mean_entropy += entropy.mean().item()
             mean_bc_loss += float(bc_loss.detach())
             mean_bc_path += float(getattr(self, "_last_bc_path", 0.0))
+            mean_bc_ee += float(getattr(self, "_last_bc_ee", 0.0))
+            mean_bc_ee_share += float(getattr(self, "_last_bc_ee_share", 0.0))
             mean_bc_time += float(getattr(self, "_last_bc_time", 0.0))
             mean_bc_speed += float(getattr(self, "_last_bc_speed", 0.0))
             if mean_rnd_loss is not None:
@@ -287,6 +307,8 @@ class ExpertPPO(PPO):
         mean_entropy /= num_updates
         mean_bc_loss /= num_updates
         mean_bc_path /= num_updates
+        mean_bc_ee /= num_updates
+        mean_bc_ee_share /= num_updates
         mean_bc_time /= num_updates
         mean_bc_speed /= num_updates
         if mean_rnd_loss is not None:
@@ -306,6 +328,8 @@ class ExpertPPO(PPO):
             "entropy": mean_entropy,
             "expert_bc": mean_bc_loss,
             "expert_bc_path": mean_bc_path,
+            "expert_bc_ee": mean_bc_ee,
+            "expert_bc_ee_share": mean_bc_ee_share,
             "expert_bc_time": mean_bc_time,
             "expert_bc_speed": mean_bc_speed,
             "expert_bc_ratio": bc_ratio,
@@ -313,6 +337,8 @@ class ExpertPPO(PPO):
             "expert_lambda": lam,
             "expert_ratio": ratio,
             "expert_bc_steps": float(bc_steps),
+            "expert_bc_time_gain": self._bc_time_gain(),
+            "expert_bc_ee_gain": self._bc_ee_gain(),
         }
         if self.rnd:
             loss_dict["rnd"] = mean_rnd_loss
@@ -325,6 +351,23 @@ class ExpertPPO(PPO):
         if command is None:
             return 0.0, float("nan")
         return command.refresh_lambda()
+
+    def _bc_time_gain(self) -> float:
+        """Time-lag gain from the command cfg, or ``TIME_GAIN``."""
+        command = self.spline_command
+        cfg = getattr(command, "cfg", None)
+        return float(getattr(cfg, "expert_bc_time_gain", TIME_GAIN))
+
+    def _bc_ee_gain(self) -> float:
+        """EE share of the BC sum from the command cfg, or ``EE_BC_SHARE``."""
+        command = self.spline_command
+        cfg = getattr(command, "cfg", None)
+        share = float(getattr(cfg, "expert_bc_ee_gain", EE_BC_SHARE))
+        if share < 0.0:
+            return 0.0
+        if share >= 1.0:
+            return 1.0 - 1.0e-6
+        return share
 
     def _gate_expert_bc(self, step_obs: TensorDict, dones: torch.Tensor) -> None:
         """Hold this episode until it reaches or times out.
@@ -504,57 +547,74 @@ class ExpertPPO(PPO):
     ) -> torch.Tensor:
         if lam <= 0.0 or (bc_obs is None and timeout_obs is None):
             self._last_bc_path = 0.0
+            self._last_bc_ee = 0.0
+            self._last_bc_ee_share = 0.0
             self._last_bc_time = 0.0
             self._last_bc_speed = 0.0
             return self.actor.output_mean.sum() * 0.0
         path_loss = self.actor.output_mean.sum() * 0.0
         path_num = path_loss
         path_den = path_loss
+        ee_num = path_loss
+        ee_den = path_loss
         time_num = path_loss
         time_den = path_loss
         speed_num = path_loss
         speed_den = path_loss
         if bc_obs is not None:
             bc_obs = self._forward_bc_obs(bc_obs)
-            q_err, t_err, s_err, mask = self._expert_bc_terms(bc_obs, int(bc_obs.batch_size[0]))
+            q_err, e_err, t_err, s_err, mask = self._expert_bc_terms(bc_obs, int(bc_obs.batch_size[0]))
             weight = mask.sum()
             if float(weight) > 0.0:
                 path_num = (q_err * mask).sum()
+                ee_num = (e_err * mask).sum()
                 time_num = (t_err * mask).sum()
                 speed_num = (s_err * mask).sum()
                 path_den = weight
+                ee_den = weight
                 time_den = weight
                 speed_den = weight
         if timeout_obs is not None:
             timeout_obs = self._forward_bc_obs(timeout_obs)
-            q_err, t_err, s_err, mask = self._expert_bc_terms(timeout_obs, int(timeout_obs.batch_size[0]))
+            q_err, e_err, t_err, s_err, mask = self._expert_bc_terms(timeout_obs, int(timeout_obs.batch_size[0]))
             weight = mask.sum()
             if float(weight) > 0.0:
                 path_num = path_num + (q_err * mask).sum()
+                ee_num = ee_num + (e_err * mask).sum()
                 time_num = time_num + (t_err * mask).sum()
                 speed_num = speed_num + (s_err * mask).sum()
                 path_den = path_den + weight
+                ee_den = ee_den + weight
                 time_den = time_den + weight
                 speed_den = speed_den + weight
         if float(time_den) <= 0.0:
             self._last_bc_path = 0.0
+            self._last_bc_ee = 0.0
+            self._last_bc_ee_share = 0.0
             self._last_bc_time = 0.0
             self._last_bc_speed = 0.0
             return path_loss
         path_loss = path_num / path_den
+        ee_raw = ee_num / ee_den
         time_loss = time_num / time_den
         speed_loss = speed_num / speed_den
+        other = path_loss + time_loss + speed_loss
+        ee_loss = _scale_ee_bc_share(ee_raw, other, self._bc_ee_gain())
+        total = other + ee_loss
+        share = torch.where(total.detach() > 0.0, ee_loss.detach() / total.detach(), total.detach() * 0.0)
         self._last_bc_path = float(path_loss.detach())
+        self._last_bc_ee = float(ee_loss.detach())
+        self._last_bc_ee_share = float(share)
         self._last_bc_time = float(time_loss.detach())
         self._last_bc_speed = float(speed_loss.detach())
-        return path_loss + time_loss + speed_loss
+        return total
 
     def _expert_bc_terms(self, observations, original_batch_size: int):
         expert = observations.get("expert") if hasattr(observations, "get") else None
         command = self.spline_command
         empty = torch.zeros(original_batch_size, device=self.device)
         if expert is None or command is None:
-            return empty, empty, empty, empty
+            return empty, empty, empty, empty, empty
         expert = expert[:original_batch_size]
         if expert.shape[-1] != EXPERT_OBS_WIDTH:
             raise RuntimeError(
@@ -591,13 +651,14 @@ class ExpertPPO(PPO):
             qdd_cmd = (qd_end - qd) / dt
         q_pred = q + qd_end * dt
         q_err = _path_angle_loss(command, q_pred, path, hold, q_target)
+        e_err = _path_ee_loss(command, q_pred, path, hold, q_target)
         elapsed = expert[:, EXPERT_ELAPSED_INDEX].detach()
         spline_time = expert[:, EXPERT_SPLINE_TIME_INDEX].detach()
-        t_err = _path_time_loss(command, q_pred, path, elapsed, spline_time, dt)
+        t_err = _path_time_loss(command, q_pred, path, elapsed, spline_time, dt, self._bc_time_gain())
         s_err = _path_speed_loss(
             command, q, q_pred, qd_end, path, hold, q_target, elapsed, spline_time, dt
         )
-        return q_err, t_err, s_err, mask
+        return q_err, e_err, t_err, s_err, mask
 
 
 def _hold_reach_mask(
@@ -619,15 +680,98 @@ def _path_angle_loss(
     hold: torch.Tensor,
     q_target: torch.Tensor,
 ) -> torch.Tensor:
-    """Joint L2 to the nearest spline sample. Hold and hold-late use ``q_reach``."""
+    """Joint L2 to the nearest spline sample. Hold and hold-late pay 0 here."""
     if getattr(command, "_actions", None) is None:
         return q_pred.sum(dim=-1) * 0.0
     path_safe = path.clamp(min=0)
     length = command._lengths[path_safe]
     _, nearest_dist = command._nearest_pose(path_safe, q_pred, length)
     hold_on = _hold_reach_mask(command, path, hold, q_target)
-    reach_dist = torch.linalg.norm(q_pred - command._q_reach[path_safe], dim=-1)
-    return torch.where(hold_on, reach_dist, nearest_dist)
+    return torch.where(hold_on, torch.zeros_like(nearest_dist), nearest_dist)
+
+
+def _ensure_ee_table(command) -> None:
+    """Fill spline and ``q_reach`` ee_link poses when the command has none."""
+    if getattr(command, "_ee_pos", None) is not None:
+        return
+    with torch.no_grad():
+        ee_pos, ee_rot = ur10_ee_pose(command._q)
+        reach_pos, reach_rot = ur10_ee_pose(command._q_reach)
+    command._ee_pos = ee_pos
+    command._ee_rot = ee_rot
+    command._ee_reach_pos = reach_pos
+    command._ee_reach_rot = reach_rot
+
+
+def _ee_rotation_angle(rot_des: torch.Tensor, rot_fk: torch.Tensor) -> torch.Tensor:
+    """Angle from ``rot_des`` to ``rot_fk``, in rad. Differentiable at 0."""
+    rel = rot_des.transpose(-1, -2) @ rot_fk
+    trace = rel[..., 0, 0] + rel[..., 1, 1] + rel[..., 2, 2]
+    cos = ((trace - 1.0) * 0.5).clamp(-1.0, 1.0)
+    skew = torch.stack(
+        (
+            rel[..., 2, 1] - rel[..., 1, 2],
+            rel[..., 0, 2] - rel[..., 2, 0],
+            rel[..., 1, 0] - rel[..., 0, 1],
+        ),
+        dim=-1,
+    )
+    sin = 0.5 * torch.linalg.norm(skew, dim=-1)
+    return torch.atan2(sin, cos)
+
+
+def _path_ee_loss(
+    command,
+    q_pred: torch.Tensor,
+    path: torch.Tensor,
+    hold: torch.Tensor,
+    q_target: torch.Tensor,
+) -> torch.Tensor:
+    """ee_link exponential loss of ``q_pred``.
+
+    The reward is ``exp(-pos / 0.05) * exp(-ang / 0.05)``. The loss is
+    ``1 - reward``. On the path the target is the nearest spline sample.
+    Hold and hold-late use the ee_link pose of ``q_reach``.
+    """
+    if getattr(command, "_actions", None) is None:
+        return q_pred.sum(dim=-1) * 0.0
+    _ensure_ee_table(command)
+    path_safe = path.clamp(min=0)
+    length = command._lengths[path_safe]
+    nearest, _ = command._nearest_pose(path_safe, q_pred, length)
+    ee_pos, ee_rot = ur10_ee_pose(q_pred)
+    des_pos = command._ee_pos[path_safe, nearest]
+    des_rot = command._ee_rot[path_safe, nearest]
+    hold_on = _hold_reach_mask(command, path, hold, q_target)
+    des_pos = torch.where(hold_on.unsqueeze(-1), command._ee_reach_pos[path_safe], des_pos)
+    des_rot = torch.where(hold_on[:, None, None], command._ee_reach_rot[path_safe], des_rot)
+    pos_err = torch.linalg.norm(ee_pos - des_pos, dim=-1)
+    ang_err = _ee_rotation_angle(des_rot, ee_rot)
+    live = path >= 0
+    reward = torch.exp(-pos_err / EE_POS_STD) * torch.exp(-ang_err / EE_ANG_STD)
+    err = 1.0 - reward
+    return torch.where(live, err, torch.zeros_like(err))
+
+
+def _scale_ee_bc_share(
+    ee_loss: torch.Tensor, other_loss: torch.Tensor, share: float = EE_BC_SHARE
+) -> torch.Tensor:
+    """Scale ``ee_loss`` so it is ``share`` of ``ee_loss + other_loss``.
+
+    A zero ee_link term stays zero. A share at or below 0 drops the term.
+    The scale is detached, so the exponential shape stays in the gradient.
+    """
+    share = float(share)
+    if share <= 0.0:
+        return ee_loss * 0.0
+    if share >= 1.0:
+        share = 1.0 - 1.0e-6
+    ee = ee_loss.detach()
+    other = other_loss.detach()
+    live = (ee > 1.0e-8) & (other > 0.0)
+    target = (share / (1.0 - share)) * other
+    scale = torch.where(live, target / ee.clamp(min=1.0e-8), torch.ones_like(ee))
+    return ee_loss * scale
 
 
 def _soft_path_progress(command, q_pred: torch.Tensor, path: torch.Tensor, length: torch.Tensor) -> torch.Tensor:
@@ -649,13 +793,13 @@ def _path_time_loss(
     elapsed: torch.Tensor,
     spline_time: torch.Tensor,
     dt: float,
+    time_gain: float = TIME_GAIN,
 ) -> torch.Tensor:
     """Lag of predicted path progress behind a clock faster than the spline.
 
     ``elapsed`` is episode time. An OVF end stops that clock with the
     episode. ``TIME_SCALE`` 0.85 puts the clock at the path end after 85%
-    of the spline duration. ``TIME_GAIN`` 16 makes a lag of 0.5 pay 8,
-    above the ``is_alive`` cost 5.04 of the 18000 short-path delay.
+    of the spline duration. ``time_gain`` multiplies that lag.
     """
     if getattr(command, "_actions", None) is None:
         return q_pred.sum(dim=-1) * 0.0
@@ -667,7 +811,7 @@ def _path_time_loss(
     target = target.clamp(min=0.0, max=1.0)
     lag = (target - progress).clamp(min=0.0)
     late = (path >= 0) & (spline_time > 0.0)
-    return torch.where(late, TIME_GAIN * lag, torch.zeros_like(lag))
+    return torch.where(late, float(time_gain) * lag, torch.zeros_like(lag))
 
 
 def _path_speed_cap(command, path: torch.Tensor, length: torch.Tensor) -> torch.Tensor:

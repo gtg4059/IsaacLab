@@ -199,7 +199,12 @@ def _attach_spline_expert(runner, env) -> None:
         return
     runner.alg.spline_command = term
     lam, ratio = term.refresh_lambda()
-    print(f"[INFO] Spline expert BC: lambda {lam:.3f}, ratio {ratio:.3f}, paths {term.num_paths}.")
+    time_gain = float(getattr(term.cfg, "expert_bc_time_gain", 4.0))
+    ee_gain = float(getattr(term.cfg, "expert_bc_ee_gain", 0.30))
+    print(
+        f"[INFO] Spline expert BC: lambda {lam:.3f}, ratio {ratio:.3f}, paths {term.num_paths}, "
+        f"time gain {time_gain:.3f}, ee gain {ee_gain:.3f}."
+    )
 
 
 def _install_lr_switch(runner, agent_cfg) -> None:

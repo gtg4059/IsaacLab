@@ -12,8 +12,12 @@ start and goal as the torque plant. On the path the behavior-cloning angle
 target is one sample ahead of the floor sample. A late arm keeps that
 same floor-plus-one angle.
 The path loss is the joint L2 from the one-step predicted pose to the
-nearest spline sample. After the path the loss holds ``q_reach``.
-A late arm whose packed target is already ``q_reach`` keeps that hold.
+nearest spline sample. The ee_link term is an exponential pose reward
+converted to a loss, scaled to 30% of the behavior-cloning sum. On the
+path the ee_link target is the nearest spline
+sample. After the path the joint hold is off and the ee_link target is
+the pose of ``q_reach``. A late arm whose packed target is already
+``q_reach`` keeps that ee_link hold.
 On the path the speed loss is the per-joint signed shortfall below the
 nearest-sample table speed, and only while the pose stays on that path.
 A faster command in the same direction pays 0. After the hold, a
@@ -69,8 +73,12 @@ class UR10CRIFVelReachEnvCfg(UR10CRIFReachEnvCfg):
         # target is one sample ahead of the floor sample. A late arm keeps
         # that same floor-plus-one angle. The path loss is the joint L2
         # from the one-step predicted pose to the nearest spline sample.
-        # After the path the loss holds q_reach. A late arm whose packed
-        # target is already q_reach keeps that hold. On the path the speed
+        # The ee_link term is an exponential pose reward converted to a
+        # loss, scaled to 30% of the behavior-cloning sum. On
+        # the path the ee_link target is the nearest spline sample. After
+        # the path the joint hold is off and the ee_link target is the
+        # pose of q_reach. A late arm whose packed target is already
+        # q_reach keeps that ee_link hold. On the path the speed
         # loss is the signed shortfall below the nearest-sample table
         # speed, and only while the pose stays on that path. Inside
         # 0.05 rad of q_reach the floor turns off and a joint speed

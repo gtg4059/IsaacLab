@@ -29,9 +29,12 @@ path. ``qd = 0`` only after the arm is at ``q_reach``.
 A rollback to the spawn pose selects sample 0 again.
 The mask value is ``1 / path length`` so each path has the same weight in
 the behavior-cloning average. The behavior-cloning loss is the joint L2
-from the one-step predicted pose to the nearest spline sample. Hold uses
-the joint L2 to ``q_reach``. A late arm whose packed target is already
-``q_reach`` keeps that hold. On the path the speed loss is the per-joint
+from the one-step predicted pose to the nearest spline sample, plus an
+ee_link exponential term scaled to 30% of the behavior-cloning sum. On
+the path the ee_link target
+is the nearest spline sample. After the path the joint hold is off and
+the ee_link target is the pose of ``q_reach``. A late arm whose packed
+target is already ``q_reach`` keeps that ee_link hold. On the path the speed loss is the per-joint
 signed shortfall below the nearest-sample table speed, and only while
 the pose stays on that path. A faster command in the same direction
 pays 0. After the hold, a remaining joint gap above 0.05 rad pays the
@@ -43,7 +46,7 @@ clock that runs faster than the spline, and a late pose pays that lag
 times a gain large enough to exceed the ``is_alive`` cost of the same
 delay. The clock is episode elapsed time. A rollback keeps that clock,
 so the rolled-back seconds stay in the time loss. A timeout still enters
-the path loss, the time loss, and the speed loss.
+the path loss, the ee_link loss, the time loss, and the speed loss.
 
 The expert vector is current ``q``, current ``qd``, target ``q``, target
 ``qd``, target ``qdd``, target ``tau``, the mask, a hold flag, the
@@ -65,6 +68,7 @@ from isaaclab.utils import configclass
 from isaaclab.utils.math import quat_unique, subtract_frame_transforms
 
 from .angle_lag_loss import ANGLE_I_LEAK, ANGLE_I_MAX, delayed_angle_gap
+from .ur10_analytical_ik import ur10_ee_pose
 from isaaclab_tasks.manager_based.manipulation.reach.spline_expert_table import expert_lambda, load_table
 
 if TYPE_CHECKING:
@@ -126,6 +130,7 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
         self._tau = torch.as_tensor(table["tau"], device=device, dtype=torch.float32)
         self._q_reach = torch.as_tensor(table["q_reach"], device=device, dtype=torch.float32)
         self._tau_reach = torch.as_tensor(table["tau_reach"], device=device, dtype=torch.float32)
+        self._cache_ee_table()
         self._actions = torch.as_tensor(table["actions"], device=device, dtype=torch.float32)
         self._lengths = torch.as_tensor(table["lengths"], device=device, dtype=torch.long)
         self._times = torch.as_tensor(table["times"], device=device, dtype=torch.float32)
@@ -541,6 +546,16 @@ class SplineExpertPoseCommand(UniformPoseTrigCommand):
             self._expert_speed_limit = None
         self._scale_checked = True
 
+    def _cache_ee_table(self) -> None:
+        """ee_link position and rotation of every spline sample and of ``q_reach``."""
+        with torch.no_grad():
+            ee_pos, ee_rot = ur10_ee_pose(self._q)
+            reach_pos, reach_rot = ur10_ee_pose(self._q_reach)
+        self._ee_pos = ee_pos
+        self._ee_rot = ee_rot
+        self._ee_reach_pos = reach_pos
+        self._ee_reach_rot = reach_rot
+
 
 def select_time_aligned_sample(
     issued: torch.Tensor,
@@ -617,3 +632,9 @@ class SplineExpertPoseCommandCfg(UniformPoseTrigCommandCfg):
 
     expert_match_limit: float = 0.50
     """On-path limit of joint L2 plus velocity L2 times the step, in rad."""
+
+    expert_bc_time_gain: float = 4.0
+    """Gain on the behavior-cloning path-progress lag. Defaults to 4."""
+
+    expert_bc_ee_gain: float = 0.30
+    """Share of the behavior-cloning sum assigned to the ee_link term. Defaults to 0.30."""

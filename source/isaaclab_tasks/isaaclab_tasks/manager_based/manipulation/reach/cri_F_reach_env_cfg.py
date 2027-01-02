@@ -431,7 +431,11 @@ class CRIFCurriculumCfg:
     sample. A late arm keeps that same floor-plus-one angle. On both
     plants the path loss matches ``q``.
     The path loss is the joint L2 from the one-step predicted pose to the
-    nearest spline sample. After the path the loss holds ``q_reach``.
+    nearest spline sample. The ee_link term is an exponential pose
+    reward converted to a loss, scaled to 30% of the behavior-cloning
+    sum. On the path the ee_link target is the nearest spline
+    sample. After the path the joint hold is off and the ee_link target
+    is the pose of ``q_reach``.
     On the path the speed loss is the signed shortfall below the
     nearest-sample table speed, and only while the pose stays on that
     path. Inside 0.05 rad of ``q_reach`` the speed floor turns off and a
